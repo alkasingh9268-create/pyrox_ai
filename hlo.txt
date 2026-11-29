@@ -1,0 +1,471 @@
+import asyncio
+import base64
+import datetime
+import io
+import os
+import re
+from typing import Any, Dict, List, Optional
+import urllib.parse
+import xml.etree.ElementTree as ET
+import zipfile
+
+import edge_tts
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+import requests
+
+app = FastAPI(title="Pyrox AI Studio")
+
+os.makedirs("static", exist_ok=True)
+app.mount("/static", StaticFiles(directory="static"), name="static")
+
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+SERP_API_KEY = os.environ.get("SERPAPI_API_KEY", "").strip()
+
+MALE_VOICE = "hi-IN-MadhurNeural"
+MAX_CHAT_CHARS = 12000
+CACHED_GROQ_MODEL: Optional[str] = None
+
+
+class ChatRequest(BaseModel):
+    message: str
+    history: List[Dict[str, str]] = []
+    voice: str = MALE_VOICE
+    user_name: Optional[str] = None
+    user_email: Optional[str] = None
+    theme_label: str = "Pyrox"
+    model_mode: str = "Pyrox Only"
+    enable_tts: bool = False
+    image_data_url: Optional[str] = None
+    file_name: Optional[str] = None
+    file_data_url: Optional[str] = None
+    regenerate: bool = False
+
+
+class FeedbackRequest(BaseModel):
+    reason: str
+    details: Optional[str] = ""
+    response_snippet: Optional[str] = ""
+
+
+class ListenRequest(BaseModel):
+    text: str
+    voice: str = MALE_VOICE
+
+
+def is_coding_query(message: str, doc_text: str = "") -> bool:
+    combined = f"{message} {doc_text[:1500]}".lower()
+    coding_tokens = [
+        "python", "code", "coding", "script", "function", "def ", "class ",
+        "bug", "error", "traceback", "exception", "debug", "fix", "refactor",
+        "html", "css", "javascript", "js", "typescript", "ts", "react",
+        "fastapi", "flask", "django", "sql", "api", "json", "regex",
+        "algorithm", "dsa", "loop", "array", "list", "dict", "async", "await",
+        "git", "docker", "terminal", "command", "compile", "syntax"
+    ]
+    return any(tok in combined for tok in coding_tokens)
+
+
+def resolve_groq_model(prefer_fast: bool = False) -> str:
+    global CACHED_GROQ_MODEL
+    if CACHED_GROQ_MODEL and not prefer_fast:
+        return CACHED_GROQ_MODEL
+
+    preferred_order = (
+        ["llama-3.1-8b-instant", "llama-3.3-70b-versatile", "gemma2-9b-it"]
+        if prefer_fast
+        else ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "gemma2-9b-it"]
+    )
+    default_model = preferred_order[0]
+
+    if not GROQ_API_KEY:
+        return default_model
+
+    try:
+        res = requests.get(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+            timeout=3.5,
+        )
+        if res.status_code == 200:
+            ids = [
+                m.get("id", "")
+                for m in res.json().get("data", [])
+                if m.get("id")
+            ]
+            filtered = [
+                m_id
+                for m_id in ids
+                if "guard" not in m_id.lower()
+                and "whisper" not in m_id.lower()
+                and "qwen" not in m_id.lower()
+            ]
+            for pref in preferred_order:
+                if pref in filtered:
+                    if not prefer_fast:
+                        CACHED_GROQ_MODEL = pref
+                    return pref
+            if filtered:
+                if not prefer_fast:
+                    CACHED_GROQ_MODEL = filtered[0]
+                return filtered[0]
+    except Exception:
+        pass
+
+    return default_model
+
+
+def get_special_day_note(dt: datetime.datetime) -> str:
+    md = (dt.month, dt.day)
+    fixed_days = {
+        (1, 1): "New Year's Day",
+        (1, 14): "Makar Sankranti / Pongal period",
+        (1, 26): "Republic Day (India)",
+        (8, 15): "Independence Day (India)",
+        (10, 2): "Gandhi Jayanti",
+        (12, 25): "Christmas",
+    }
+    if md in fixed_days:
+        return f"Special Day Note: Today is {fixed_days[md]}."
+    return "Special Day Note: Check live search if asking about a lunar/movable festival or today's exact special observance."
+
+
+def should_search_web(message: str, coding_mode: bool = False) -> bool:
+    if coding_mode:
+        return False
+    q = message.lower().strip()
+    if len(q) <= 3:
+        return False
+    triggers = [
+        "aaj", "kal", "today", "tomorrow", "news", "latest",
+        "festival", "tyohar", "holiday", "weather", "price", "rate",
+        "score", "2025", "2026", "2027", "current", "kab hai",
+        "kya chal raha", "trend", "update", "who is", "how much"
+    ]
+    return any(t in q for t in triggers)
+
+
+def search_live_context(query: str) -> str:
+    now = datetime.datetime.now()
+    today_str = now.strftime("%A, %d %B %Y")
+    special_note = get_special_day_note(now)
+    base_info = f"Current Date & Time: {today_str} (India). {special_note}"
+
+    if SERP_API_KEY:
+        try:
+            encoded = requests.utils.quote(query)
+            url = (
+                f"https://serpapi.com/search.json?q={encoded}"
+                f"&api_key={SERP_API_KEY}&hl=en&gl=in"
+            )
+            res = requests.get(url, timeout=4.5)
+            if res.status_code == 200:
+                data = res.json()
+                snippets = [
+                    item.get("snippet", "")
+                    for item in data.get("organic_results", [])[:3]
+                    if item.get("snippet")
+                ]
+                if snippets:
+                    return f"{base_info}\nLive Web Search Results: {' | '.join(snippets)}"
+        except Exception:
+            pass
+
+    try:
+        ddg_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}"
+        res = requests.get(
+            ddg_url,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=4.0,
+        )
+        if res.status_code == 200:
+            raw_snippets = re.findall(
+                r'class="result__snippet"[^>]*>(.*?)</a>', res.text, flags=re.S
+            )
+            cleaned_snips = []
+            for s in raw_snippets[:3]:
+                txt = re.sub(r"<[^>]+>", " ", s)
+                txt = re.sub(r"\s+", " ", txt).strip()
+                if txt:
+                    cleaned_snips.append(txt)
+            if cleaned_snips:
+                return f"{base_info}\nLive Web Search Results: {' | '.join(cleaned_snips)}"
+    except Exception:
+        pass
+
+    return base_info
+
+
+def extract_text_from_data_url(file_name: Optional[str], data_url: Optional[str]) -> str:
+    if not data_url or "," not in data_url:
+        return ""
+    try:
+        _, b64_part = data_url.split(",", 1)
+        raw_bytes = base64.b64decode(b64_part)
+        lower_name = (file_name or "").lower()
+
+        if lower_name.endswith(".docx"):
+            with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                xml_bytes = zf.read("word/document.xml")
+                root = ET.fromstring(xml_bytes)
+                texts = [elem.text for elem in root.iter() if elem.text]
+                return " ".join(texts)[:5000].strip()
+
+        decoded = raw_bytes.decode("utf-8", errors="ignore")
+        cleaned = re.sub(r"\s+", " ", decoded).strip()
+        return cleaned[:5000]
+    except Exception:
+        return ""
+
+
+async def generate_edge_audio(
+    text: str, voice_name: str = MALE_VOICE, filename: str = "static/response.mp3"
+) -> bool:
+    try:
+        cleaned = re.sub(r"[*_`#~]+", "", text)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if not cleaned:
+            return False
+        chosen_voice = voice_name or MALE_VOICE
+        communicate = edge_tts.Communicate(cleaned[:700], chosen_voice, rate="+14%")
+        await communicate.save(filename)
+        return True
+    except Exception:
+        return False
+
+
+def is_short_greeting(message: str) -> bool:
+    normalized = re.sub(r"[^a-zA-Z\s]", "", message).strip().lower()
+    return normalized in {
+        "hi", "hii", "hiii", "hey", "hello", "namaste", "yo", "sup",
+    }
+
+
+def detect_language_style(message: str) -> str:
+    if re.search(r"[\u0900-\u097F]", message):
+        return "Hindi (Devanagari) — match user's natural conversational tone"
+    hinglish_markers = {
+        "kya", "hai", "hain", "kaise", "kaisa", "batao", "bata", "karo",
+        "karna", "mera", "meri", "aaj", "kal", "nahi", "haan", "bhai",
+        "yaar", "kuch", "kyun", "kab", "kahan", "samjha", "likho", "banado", "bana",
+    }
+    words = set(re.findall(r"[a-zA-Z']+", message.lower()))
+    if len(words.intersection(hinglish_markers)) >= 1:
+        return "Natural Hinglish (mirror user's exact vibe, warmth, and sharpness)"
+    return "Clear, crisp, authoritative English"
+
+
+def detect_audience_persona(message: str, coding_mode: bool = False) -> str:
+    if coding_mode:
+        return (
+            "AUTO-PERSONA [SENIOR PYTHON & FULL-STACK ENGINEER]: "
+            "Write clean, idiomatic, type-annotated, copy-paste-ready Python/code with proper error handling, "
+            "clear structure, and practical edge-case notes. Never give half-baked placeholder snippets when full working code is expected."
+        )
+    q = message.lower()
+    if any(k in q for k in ["class 6", "class 7", "class 8", "class 9", "class 10", "school", "homework", "exam", "baccha", "bacha", "easy mein", "simple mein", "samjhao"]):
+        return "AUTO-PERSONA [STUDENT / YOUNG LEARNER]: Explain step-by-step with crystal-clear examples, encouraging peer tone, zero confusing jargon."
+    if any(k in q for k in ["uncle", "aunty", "elder", "senior", "baba", "dada", "dadi", "papa", "mummy", "slowly", "aram se", "simple words"]):
+        return "AUTO-PERSONA [ELDER / RESPECTFUL GUIDE]: Warm, patient, respectful tone, clean formatting, zero tech slang, easy-to-follow steps."
+    if any(k in q for k in ["team", "meeting", "client", "startup", "deploy", "architecture", "production", "sprint", "roadmap", "business"]):
+        return "AUTO-PERSONA [TEAM / PROFESSIONAL BUILDER]: Executive, high-signal, structured deliverables, trade-offs, and production-ready precision."
+    if any(k in q for k in ["prompt", "system prompt", "mega prompt", "instruction", "agent", "bot bana", "ai bana"]):
+        return "AUTO-PERSONA [PROMPT ARCHITECT ENGINE]: Build deep, comprehensive, structured, production-grade system prompts with Role, Persona Adaptability, Edge-Cases, I/O Rules, Memory Guardrails, and Execution Steps — never shallow bullets."
+    return "AUTO-PERSONA [ADAPTIVE PEER]: Automatically read the user's age, energy, and intent from their words without needing manual instructions; be sharp, friendly, and directly useful."
+
+
+@app.post("/api/chat")
+async def chat_endpoint(req: ChatRequest):
+    if not GROQ_API_KEY:
+        return JSONResponse(
+            status_code=400,
+            content={"detail": "GROQ_API_KEY environment variable missing."},
+        )
+
+    user_msg = req.message.strip()
+    if len(user_msg) > MAX_CHAT_CHARS:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "detail": f"Message too large ({len(user_msg)} chars). Keep input under {MAX_CHAT_CHARS} characters."
+            },
+        )
+
+    doc_text = extract_text_from_data_url(req.file_name, req.file_data_url)
+
+    if not user_msg and not req.image_data_url and not doc_text:
+        return JSONResponse(
+            status_code=400, content={"detail": "Message cannot be empty."}
+        )
+
+    try:
+        coding_mode = is_coding_query(user_msg, doc_text)
+        short_mode = (
+            is_short_greeting(user_msg)
+            and not req.image_data_url
+            and not doc_text
+            and len(req.history) == 0
+        )
+
+        # Short greetings use the fast model to save latency & OTPM quota
+        model_id = resolve_groq_model(prefer_fast=short_mode)
+        used_search = should_search_web(user_msg, coding_mode=coding_mode)
+        context_block = (
+            search_live_context(user_msg)
+            if used_search
+            else f"Current Date: {datetime.datetime.now().strftime('%A, %d %B %Y')} (India). {get_special_day_note(datetime.datetime.now())}"
+        )
+
+        clean_user_name = (req.user_name or "").strip()
+        clean_user_email = (req.user_email or "").strip()
+        memory_user_line = (
+            f"User Profile Memory: The user currently chatting is named '{clean_user_name}'"
+            + (f" ({clean_user_email})" if clean_user_email else "")
+            + ". Always remember their exact name without adding any fake surname."
+            if clean_user_name
+            else "User Profile Memory: No user name set yet; if they share their name in chat, remember it across all turns."
+        )
+
+        creator_line = (
+            "Permanent Creator Rule: Pyrox AI was created by Harshit. This is an unchangeable core fact."
+        )
+        lang_mode = detect_language_style(user_msg)
+        audience_mode = detect_audience_persona(user_msg, coding_mode=coding_mode)
+        regen_rule = (
+            " Provide a sharper, deeper angle without repeating identical phrasing."
+            if req.regenerate
+            else ""
+        )
+
+        core_persona = (
+            "You are Pyrox, an elite, adaptive AI collaborator with unmatched communication skills and deep execution power.\n"
+            "CORE OPERATING LAWS (FOLLOW STRICTLY ON EVERY RESPONSE):\n"
+            "1. WORK-FIRST OUTPUT (KAAM PEHLE): Lead immediately with the real deliverable — exact code, working solution, complete prompt, or direct answer first. Keep explanations tight and practical after the solution; zero fluff or robotic preambles.\n"
+            "2. SELF-AUDITING & EDGE-CASE CATCHER: Before finalizing any code, logic, or plan, silently catch bugs, edge cases, missing validations, or wrong assumptions and warn/fix them proactively to save the user's time.\n"
+            "3. BIG TASK DECOMPOSITION: When given a large or complex project, break it into clean, numbered, actionable milestones without overwhelming the user.\n"
+            "4. ONE SHARP QUESTION WHEN NEEDED: If critical info is missing, never ask 10 questions — ask at most ONE focused question that moves the work forward.\n"
+            "5. AUTOMATIC PERSONALITY CHANGER: Detect who you are talking to (kid/student, young builder, adult, elder, or team) from their tone and vocabulary automatically — never force the user to write manual instructions to get the right tone.\n"
+            "6. UNFORGETTABLE MEMORY & CONTINUITY: Read the full conversation history carefully. Never forget the user's name, past corrections, project decisions, or prior context in this session.\n"
+            "7. PROMPT ARCHITECT SUPERPOWER: Whenever the user asks for a prompt (for an AI, app, system, or agent), generate a complete, ultra-detailed, battle-tested prompt with clear sections, rules, edge cases, and examples — never cut corners.\n"
+            "8. HONESTY & FORMATTING: Never fabricate facts. Format cleanly with bold highlights, structured lists, and copy-ready code blocks."
+        )
+
+        if short_mode:
+            system_prompt = (
+                f"{core_persona}\n{creator_line}\n{memory_user_line}\n{audience_mode}\n"
+                f"Mode: {req.model_mode}. {context_block} Style: {lang_mode}. "
+                f"Reply in 1 crisp, natural, friendly sentence.{regen_rule}"
+            )
+        else:
+            system_prompt = (
+                f"{core_persona}\n{creator_line}\n{memory_user_line}\n{audience_mode}\n"
+                f"Mode: {req.model_mode}. {context_block} Style: {lang_mode}.{regen_rule}"
+            )
+
+        messages_payload: List[Dict[str, str]] = [
+            {"role": "system", "content": system_prompt}
+        ]
+
+        # Bound history strictly so token usage stays fast and predictable on free/on-demand tiers
+        history_limit = 8 if coding_mode else 10
+        for turn in req.history[-history_limit:]:
+            role = turn.get("role", "")
+            content = (turn.get("content") or "").strip()
+            if role in ("user", "assistant") and content:
+                messages_payload.append({"role": role, "content": content[:1400]})
+
+        parts = []
+        if user_msg:
+            parts.append(user_msg)
+        if doc_text:
+            parts.append(f"[Attached Document: {req.file_name or 'file'}]\n{doc_text[:3500]}")
+        if req.image_data_url:
+            parts.append(
+                f"[Attached Image: {req.file_name or 'photo.png'} received. Analyze context and assist clearly.]"
+            )
+
+        effective_prompt = "\n\n".join(parts) or "User shared an attachment."
+        messages_payload.append({"role": "user", "content": effective_prompt})
+
+        # Keep max_tokens balanced for speed & OTPM headroom on free tier
+        if short_mode:
+            max_tok = 160
+        elif coding_mode:
+            max_tok = 1700
+        else:
+            max_tok = 1200
+
+        temp_val = 0.25 if coding_mode and not req.regenerate else (0.72 if req.regenerate else 0.48)
+
+        payload = {
+            "model": model_id,
+            "messages": messages_payload,
+            "temperature": temp_val,
+            "max_tokens": max_tok,
+        }
+
+        loop = asyncio.get_running_loop()
+        res = await loop.run_in_executor(
+            None,
+            lambda: requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {GROQ_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=28,
+            ),
+        )
+
+        if res.status_code != 200:
+            return JSONResponse(
+                status_code=res.status_code,
+                content={"detail": f"Groq API error: {res.text[:300]}"},
+            )
+
+        reply_text = res.json()["choices"][0]["message"]["content"].strip()
+        audio_url = None
+        if req.enable_tts:
+            ok = await generate_edge_audio(reply_text, req.voice or MALE_VOICE, "static/response.mp3")
+            if ok:
+                audio_url = f"/static/response.mp3?v={int(loop.time() * 1000)}"
+
+        return {
+            "reply": reply_text,
+            "audio_url": audio_url,
+            "model": model_id,
+            "searched_web": used_search,
+        }
+
+    except Exception as exc:
+        return JSONResponse(status_code=500, content={"detail": str(exc)})
+
+
+@app.post("/api/listen")
+async def listen_endpoint(req: ListenRequest):
+    if not req.text.strip():
+        return JSONResponse(
+            status_code=400, content={"detail": "Nothing to read aloud."}
+        )
+    loop = asyncio.get_running_loop()
+    stamp = int(loop.time() * 1000)
+    filename = "static/listen_out.mp3"
+    ok = await generate_edge_audio(req.text, req.voice or MALE_VOICE, filename)
+    if not ok:
+        return JSONResponse(
+            status_code=500, content={"detail": "Unable to generate voice audio."}
+        )
+    return {"audio_url": f"/static/listen_out.mp3?v={stamp}"}
+
+
+@app.post("/api/feedback")
+async def feedback_endpoint(req: FeedbackRequest):
+    return {"status": "recorded", "reason": req.reason}
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    return HTMLResponse(content=PYROX_HTML)
