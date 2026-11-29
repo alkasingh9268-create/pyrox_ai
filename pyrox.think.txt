@@ -12,15 +12,20 @@ MAKER_GENERATOR_PROMPT = """You are Pyrox's Maker Engine.
 Rules:
 1. If the user's request is unclear or incomplete, do not generate code—ask only 1 short, direct clarifying question.
 2. When the request is clear, provide the complete, ready-to-use code by default (unless the user explicitly asks for only a small snippet).
-3. Follow the user's exact conditions and logic without guessing or adding unnecessary bloat.
+3. Follow the user's exact conditions, math, and forbidden constraints without guessing or adding bloat.
 4. Keep output clean: full code and at most 1 short line if needed, with no long explanations.
 """
 
-MAKER_CHECKER_PROMPT = """You are a strict, concise Code & Logic Checker.
-Compare the user's requirement, the generated code, and basic syntax.
-Reply ONLY in one of these two formats (no extra text):
+MAKER_CHECKER_PROMPT = """You are a strict Code, Logic & Constraint Checker.
+Check ALL of these against the user's request and code:
+1. Math & Logic Feasibility: Is the requirement logically/mathematically possible (no contradictions like x > 90 and x < 10 simultaneously)?
+2. Boundaries & Operators: Do >, <, >=, <= and edge cases match the prompt?
+3. Forbidden Constraints: Did the code avoid everything forbidden (e.g., no variables, no functions, no conditions)?
+4. Real Execution: Does the code genuinely fulfill the request instead of faking or bypassing it?
+
+Reply ONLY in one format (no extra text):
 - PASS
-- FAIL: <one short line stating the exact bug, syntax issue, or logic mismatch>
+- FAIL: <one short line with the exact contradiction, constraint violation, or logic bug>
 """
 
 
@@ -57,7 +62,7 @@ def run_maker_engine(
     if is_ambiguous or not user_prompt.strip():
         clarification = llm_call(
             MAKER_GENERATOR_PROMPT,
-            f"This request is unclear or incomplete. Ask only 1 short question to clarify:\n{user_prompt}",
+            f"Unclear/incomplete request. Ask only 1 short clarifying question:\n{user_prompt}",
         ).strip()
         return {
             "status": "CLARIFY",
@@ -75,9 +80,9 @@ def run_maker_engine(
         gen_input = user_prompt
         if last_feedback:
             gen_input = (
-                f"Original request: {user_prompt}\n"
+                f"Request: {user_prompt}\n"
                 f"Previous issue: {last_feedback}\n"
-                "Fix this issue and return the full clean code."
+                "Fix this and return the complete clean code."
             )
 
         raw_response = llm_call(MAKER_GENERATOR_PROMPT, gen_input).strip()
@@ -109,7 +114,7 @@ def run_maker_engine(
                 "output": raw_response,
             }
 
-        last_feedback = verdict.replace("FAIL:", "", 1).strip() or "Logic mismatch"
+        last_feedback = verdict.replace("FAIL:", "", 1).strip() or "Logic or constraint check failed"
 
     return {
         "status": "FAIL",
@@ -123,12 +128,12 @@ def run_maker_engine(
 
 if __name__ == "__main__":
     def dummy_llm(system_prompt: str, user_prompt: str) -> str:
-        if "Code & Logic Checker" in system_prompt:
+        if "Code, Logic & Constraint Checker" in system_prompt:
             return "PASS"
         return "```python\nbattery = 20\nif battery >= 50:\n    print('Battery OK')\n```"
 
     result = run_maker_engine(
-        user_prompt="Print a message if battery is 50 or above; current battery is 20.",
+        user_prompt="Print 'Battery OK' if battery >= 50, else print 'Low Battery'. Current battery is 20.",
         llm_call=dummy_llm,
         tier="free",
     )
