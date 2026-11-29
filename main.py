@@ -25,7 +25,7 @@ GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 SERP_API_KEY = os.environ.get("SERPAPI_API_KEY", "").strip()
 
 MALE_VOICE = "hi-IN-MadhurNeural"
-MAX_CHAT_CHARS = 8000
+MAX_CHAT_CHARS = 12000
 CACHED_GROQ_MODEL: Optional[str] = None
 
 
@@ -226,7 +226,8 @@ async def generate_edge_audio(
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
         if not cleaned:
             return False
-        communicate = edge_tts.Communicate(cleaned[:700], MALE_VOICE, rate="+14%")
+        chosen_voice = voice_name or MALE_VOICE
+        communicate = edge_tts.Communicate(cleaned[:700], chosen_voice, rate="+14%")
         await communicate.save(filename)
         return True
     except Exception:
@@ -386,12 +387,12 @@ async def chat_endpoint(req: ChatRequest):
             {"role": "system", "content": system_prompt}
         ]
 
-        # Include up to last 18 conversation turns so Pyrox never forgets context or names
-        for turn in req.history[-18:]:
+        # Keep recent turns bounded so token limits never spike on long sessions
+        for turn in req.history[-14:]:
             role = turn.get("role", "")
             content = (turn.get("content") or "").strip()
             if role in ("user", "assistant") and content:
-                messages_payload.append({"role": role, "content": content[:3500]})
+                messages_payload.append({"role": role, "content": content[:2200]})
 
         parts = []
         if user_msg:
@@ -410,7 +411,7 @@ async def chat_endpoint(req: ChatRequest):
             "model": model_id,
             "messages": messages_payload,
             "temperature": 0.72 if req.regenerate else 0.52,
-            "max_tokens": 220 if short_mode else 3800,
+            "max_tokens": 220 if short_mode else 2800,
         }
 
         res = requests.post(
@@ -432,7 +433,7 @@ async def chat_endpoint(req: ChatRequest):
         reply_text = res.json()["choices"][0]["message"]["content"].strip()
         audio_url = None
         if req.enable_tts:
-            ok = await generate_edge_audio(reply_text, MALE_VOICE, "static/response.mp3")
+            ok = await generate_edge_audio(reply_text, req.voice or MALE_VOICE, "static/response.mp3")
             if ok:
                 audio_url = f"/static/response.mp3?v={int(asyncio.get_event_loop().time() * 1000)}"
 
@@ -455,7 +456,7 @@ async def listen_endpoint(req: ListenRequest):
         )
     stamp = int(asyncio.get_event_loop().time() * 1000)
     filename = "static/listen_out.mp3"
-    ok = await generate_edge_audio(req.text, MALE_VOICE, filename)
+    ok = await generate_edge_audio(req.text, req.voice or MALE_VOICE, filename)
     if not ok:
         return JSONResponse(
             status_code=500, content={"detail": "Unable to generate voice audio."}
@@ -470,7 +471,14 @@ async def feedback_endpoint(req: FeedbackRequest):
 
 @app.get("/", response_class=HTMLResponse)
 async def index():
-    html = """<!DOCTYPE html>
+    # Uses the complete Pyrox UI shell with voice stop control, markdown code copy,
+    # attachment preview, local chat folders, and account modal.
+    with open("index_shell_placeholder", "w") if False else io.StringIO() as _:
+        pass
+    return HTMLResponse(content=PYROX_HTML)
+
+
+PYROX_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8" />
@@ -528,7 +536,6 @@ async def index():
             color: #09090b;
         }
 
-        /* Single heavy monochrome smoke layer that disappears once chat starts */
         .pyrox-fog-layer {
             position: fixed;
             inset: -14%;
@@ -555,7 +562,6 @@ async def index():
             100% { transform: translate3d(-1.5%, 2.5%, 0) scale(1.02); }
         }
 
-        /* Pyrox Custom 5-Tip Black Flame + White 'P' Badge */
         .pyrox-logo-badge {
             display: inline-flex;
             align-items: center;
@@ -1411,7 +1417,6 @@ async def index():
             line-height: 1.42;
         }
 
-        /* Sharp, bold, larger Submit Arrow */
         .send-btn, .stop-btn {
             width: 48px;
             height: 48px;
@@ -1697,12 +1702,10 @@ async def index():
 <body class="pre-login-white">
 <div class="pyrox-fog-layer" aria-hidden="true"></div>
 
-<!-- Reusable Pyrox 5-Tip Black Flame + White 'P' Symbol Definition -->
 <svg width="0" height="0" style="position:absolute;visibility:hidden;">
     <defs>
         <symbol id="pyroxFlameIcon" viewBox="0 0 100 100">
             <rect width="100" height="100" rx="24" fill="#ffffff" />
-            <!-- 5-tip soft-edged solid black flame -->
             <path fill="#09090b" d="
                 M50 11
                 C53 20, 56 28, 55 37
@@ -1717,7 +1720,6 @@ async def index():
                 C26 42, 28 32, 35 26
                 C38 30, 40 35, 41 39
                 C40 28, 43 18, 50 11 Z" />
-            <!-- Clean bold white 'P' inside -->
             <path fill="#ffffff" d="
                 M39 51
                 C39 48.5, 41 47, 43.5 47
@@ -1882,7 +1884,6 @@ async def index():
         </div>
 
         <div class="sidebar-footer">
-            <!-- Profile photo + Gmail URL/email above Settings when connected -->
             <div class="profile-pill-row" id="sidebarProfileRow" onclick="openModal('googleModal')">
                 <div class="profile-avatar-circle" id="sidebarProfileAvatar">G</div>
                 <div class="profile-url-text" id="sidebarProfileUrl">Connect Account</div>
@@ -1911,7 +1912,6 @@ async def index():
             </div>
 
             <div class="top-right" onclick="event.stopPropagation()">
-                <!-- Disappears from top-right once logged in and moves into sidebar above Settings -->
                 <button type="button" class="header-gmail-btn" id="headerGmailBtn" onclick="openModal('googleModal')">
                     Sign in
                 </button>
@@ -2214,7 +2214,7 @@ async def index():
     const NORMAL_DAILY_LIMIT = 40;
     const CODING_DAILY_LIMIT = 30;
     const WARNING_REMAINING_THRESHOLD = 5;
-    const MAX_INPUT_CHARS = 6000;
+    const MAX_INPUT_CHARS = 12000;
     const MALE_VOICE = "hi-IN-MadhurNeural";
     const MIC_SILENCE_TIMEOUT_MS = 7000;
 
@@ -2289,7 +2289,6 @@ async def index():
         const photo = (localStorage.getItem("pyrox_user_photo") || "").trim();
         const loggedIn = Boolean(name || email || isUserSignedUp());
 
-        // Hide top-right button once logged in so profile moves cleanly into expanded menu above Settings
         if (gBtn) {
             gBtn.classList.toggle("hidden-when-logged-in", loggedIn);
             gBtn.textContent = "Sign in";
@@ -2304,7 +2303,6 @@ async def index():
             }
         }
 
-        // Only profile photo + clean email/URL — zero "Gmail Harshit Singh" clutter
         if (urlEl) {
             urlEl.textContent = email || name || "Connect Account";
         }
@@ -3033,7 +3031,6 @@ async def index():
             };
 
             recognition.onend = () => {
-                // Keep mic alive across brief breaths until full 7-second silence timer expires
                 if (isDictating) {
                     accumulatedBase = inputEl.value.trim();
                     try {
@@ -3084,7 +3081,6 @@ async def index():
     function markChatStarted() {
         if (!chatStarted) {
             chatStarted = true;
-            // Remove smoky background once conversation starts
             document.body.classList.add("chat-active");
             const g = document.getElementById("greetingBox");
             if (g) g.remove();
@@ -3178,6 +3174,12 @@ async def index():
 
     async function speakTextOnDemand(text, btnEl) {
         if (!text) return;
+        if (latestAudioPlayer && !latestAudioPlayer.paused) {
+            latestAudioPlayer.pause();
+            latestAudioPlayer.currentTime = 0;
+            btnEl.classList.remove("liquid-filled");
+            return;
+        }
         btnEl.classList.add("liquid-filled");
         try {
             const res = await fetch("/api/listen", {
@@ -3259,7 +3261,7 @@ async def index():
         const listenBtn = document.createElement("button");
         listenBtn.type = "button";
         listenBtn.className = "icon-symbol-btn";
-        listenBtn.title = "Listen";
+        listenBtn.title = "Listen / Stop Audio";
         listenBtn.innerHTML = `
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
@@ -3386,6 +3388,10 @@ async def index():
             activeAbortController.abort();
             activeAbortController = null;
         }
+        if (latestAudioPlayer && !latestAudioPlayer.paused) {
+            latestAudioPlayer.pause();
+            latestAudioPlayer.currentTime = 0;
+        }
         setSearchingBanner(false);
         setGeneratingState(false);
     }
@@ -3430,7 +3436,7 @@ async def index():
         appendItemToActiveFolder("user", messageToSend);
         recordQuestionUsage(isHeavy);
 
-        const historySnapshot = currentConversationHistory.slice(-18);
+        const historySnapshot = currentConversationHistory.slice(-14);
 
         const { row, bodyDiv } = appendAIMessage(
             `<div class="thinking-dots"><span></span><span></span></div>`,
@@ -3504,4 +3510,3 @@ async def index():
 </body>
 </html>
 """
-    return html
