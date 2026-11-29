@@ -1,0 +1,136 @@
+import ast
+import re
+from typing import Callable, Literal
+
+
+MAX_ATTEMPTS_BY_TIER: dict[str, int] = {
+    "free": 2,
+    "paid": 3,
+}
+
+MAKER_GENERATOR_PROMPT = """You are Pyrox's Maker Engine.
+Rules:
+1. If the user's request is unclear or incomplete, do not generate code—ask only 1 short, direct clarifying question.
+2. When the request is clear, provide the complete, ready-to-use code by default (unless the user explicitly asks for only a small snippet).
+3. Follow the user's exact conditions and logic without guessing or adding unnecessary bloat.
+4. Keep output clean: full code and at most 1 short line if needed, with no long explanations.
+"""
+
+MAKER_CHECKER_PROMPT = """You are a strict, concise Code & Logic Checker.
+Compare the user's requirement, the generated code, and basic syntax.
+Reply ONLY in one of these two formats (no extra text):
+- PASS
+- FAIL: <one short line stating the exact bug, syntax issue, or logic mismatch>
+"""
+
+
+def check_python_syntax(code: str) -> str | None:
+    """Checks basic Python syntax without spending any API calls."""
+    try:
+        ast.parse(code)
+        return None
+    except SyntaxError as exc:
+        return f"SyntaxError (line {exc.lineno}): {exc.msg}"
+
+
+def extract_code_block(text: str) -> str:
+    """Extracts code from markdown fences if present."""
+    match = re.search(r"```(?:python)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    if match:
+        return match.group(1).strip()
+    return text.strip()
+
+
+def run_maker_engine(
+    user_prompt: str,
+    llm_call: Callable[[str, str], str],
+    tier: Literal["free", "paid"] = "free",
+    is_ambiguous: bool = False,
+    run_checker: bool = True,
+) -> dict:
+    """
+    Runs the Maker pipeline with minimal API calls:
+    - Ambiguous request: 1 call to ask 1 short clarifying question.
+    - Free tier: max 2 attempts | Paid tier: max 3 attempts.
+    - If still failing after limit: return a clean failure message instead of bad code.
+    """
+    if is_ambiguous or not user_prompt.strip():
+        clarification = llm_call(
+            MAKER_GENERATOR_PROMPT,
+            f"This request is unclear or incomplete. Ask only 1 short question to clarify:\n{user_prompt}",
+        ).strip()
+        return {
+            "status": "CLARIFY",
+            "attempts": 1,
+            "output": clarification,
+        }
+
+    max_attempts = MAX_ATTEMPTS_BY_TIER.get(tier, 2)
+    last_feedback = ""
+    attempts_used = 0
+
+    for _ in range(max_attempts):
+        attempts_used += 1
+
+        gen_input = user_prompt
+        if last_feedback:
+            gen_input = (
+                f"Original request: {user_prompt}\n"
+                f"Previous issue: {last_feedback}\n"
+                "Fix this issue and return the full clean code."
+            )
+
+        raw_response = llm_call(MAKER_GENERATOR_PROMPT, gen_input).strip()
+        clean_code = extract_code_block(raw_response)
+
+        # Free local syntax check before any checker call
+        syntax_error = check_python_syntax(clean_code)
+        if syntax_error:
+            last_feedback = syntax_error
+            continue
+
+        if not run_checker:
+            return {
+                "status": "PASS",
+                "attempts": attempts_used,
+                "output": raw_response,
+            }
+
+        checker_input = (
+            f"User requirement:\n{user_prompt}\n\n"
+            f"Generated code:\n{clean_code}"
+        )
+        verdict = llm_call(MAKER_CHECKER_PROMPT, checker_input).strip()
+
+        if verdict.upper().startswith("PASS"):
+            return {
+                "status": "PASS",
+                "attempts": attempts_used,
+                "output": raw_response,
+            }
+
+        last_feedback = verdict.replace("FAIL:", "", 1).strip() or "Logic mismatch"
+
+    return {
+        "status": "FAIL",
+        "attempts": attempts_used,
+        "output": (
+            "Sorry, I could not generate a reliable solution for your request after multiple attempts. "
+            "Please clarify your conditions or expected input/output so I can try again."
+        ),
+    }
+
+
+if __name__ == "__main__":
+    def dummy_llm(system_prompt: str, user_prompt: str) -> str:
+        if "Code & Logic Checker" in system_prompt:
+            return "PASS"
+        return "```python\nbattery = 20\nif battery >= 50:\n    print('Battery OK')\n```"
+
+    result = run_maker_engine(
+        user_prompt="Print a message if battery is 50 or above; current battery is 20.",
+        llm_call=dummy_llm,
+        tier="free",
+    )
+    print(result["status"], "| Attempts:", result["attempts"])
+    print(result["output"])
