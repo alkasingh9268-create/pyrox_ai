@@ -38,7 +38,7 @@ SERP_API_KEY = os.environ.get("SERPAPI_API_KEY", "").strip()
 
 MALE_VOICE = "hi-IN-MadhurNeural"
 MAX_CHAT_CHARS = 12000
-CACHED_GROQ_MODEL: Optional[str] = None
+CACHED_GROQ_MODEL: Optional[str] = "llama-3.3-70b-versatile"
 
 
 class ChatRequest(BaseModel):
@@ -80,7 +80,7 @@ def resolve_groq_model() -> str:
         res = requests.get(
             "https://api.groq.com/openai/v1/models",
             headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-            timeout=5,
+            timeout=(2.0, 3.5),
         )
         if res.status_code == 200:
             ids = [
@@ -115,6 +115,9 @@ def call_groq_sync(
     temperature: float = 0.45,
     max_tokens: int = 2600,
 ) -> str:
+    if not GROQ_API_KEY:
+        raise RuntimeError("GROQ_API_KEY environment variable missing.")
+
     model_id = resolve_groq_model()
     messages_payload: List[Dict[str, str]] = [
         {"role": "system", "content": system_prompt}
@@ -139,7 +142,7 @@ def call_groq_sync(
             "temperature": temperature,
             "max_tokens": max_tokens,
         },
-        timeout=35,
+        timeout=(3.0, 18.0),
     )
     if res.status_code != 200:
         raise RuntimeError(f"Groq API error ({res.status_code}): {res.text[:220]}")
@@ -264,6 +267,20 @@ def get_special_day_note(dt: datetime.datetime) -> str:
     return "Special Day Note: Use live search results for current events, festivals, or movable dates."
 
 
+def is_short_greeting(message: str) -> bool:
+    normalized = re.sub(r"[^a-zA-Z\s]", "", message).strip().lower()
+    return normalized in {
+        "hi",
+        "hii",
+        "hiii",
+        "hey",
+        "hello",
+        "namaste",
+        "yo",
+        "sup",
+    }
+
+
 def should_search_web(message: str) -> bool:
     q = message.lower().strip()
     if len(q) <= 3:
@@ -312,7 +329,7 @@ def search_live_context(query: str) -> str:
                 }
             )
             url = f"[https://serpapi.com/search.json](https://serpapi.com/search.json)?{params}"
-            res = requests.get(url, timeout=10)
+            res = requests.get(url, timeout=(2.5, 4.5))
             if res.status_code == 200:
                 data = res.json()
                 rich_lines: List[str] = []
@@ -364,7 +381,7 @@ def search_live_context(query: str) -> str:
         res = requests.get(
             ddg_url,
             headers={"User-Agent": "Mozilla/5.0"},
-            timeout=7,
+            timeout=(2.5, 4.0),
         )
         if res.status_code == 200:
             raw_snippets = re.findall(
@@ -417,24 +434,10 @@ async def generate_edge_audio(
             return False
         chosen_voice = voice_name or MALE_VOICE
         communicate = edge_tts.Communicate(cleaned[:850], chosen_voice, rate="+14%")
-        await communicate.save(filename)
+        await asyncio.wait_for(communicate.save(filename), timeout=10.0)
         return True
     except Exception:
         return False
-
-
-def is_short_greeting(message: str) -> bool:
-    normalized = re.sub(r"[^a-zA-Z\s]", "", message).strip().lower()
-    return normalized in {
-        "hi",
-        "hii",
-        "hiii",
-        "hey",
-        "hello",
-        "namaste",
-        "yo",
-        "sup",
-    }
 
 
 def detect_language_style(message: str) -> str:
@@ -464,6 +467,11 @@ def detect_audience_persona(message: str) -> str:
     return "AUTO-PERSONA [ADAPTIVE PEER]: Automatically read the user's age, energy, and intent from their words without needing manual instructions; be sharp, friendly, and directly useful."
 
 
+@app.get("/health")
+async def health_check():
+    return {"status": "ok", "groq_configured": bool(GROQ_API_KEY)}
+
+
 @app.post("/api/chat")
 async def chat_endpoint(req: ChatRequest):
     if not GROQ_API_KEY:
@@ -491,7 +499,6 @@ async def chat_endpoint(req: ChatRequest):
     try:
         model_id = resolve_groq_model()
 
-        # Route dedicated code-generation tasks through Maker Engine + Strict Checker
         if is_maker_request(user_msg) and not req.image_data_url and not doc_text:
             maker_reply = await asyncio.to_thread(run_builtin_maker, user_msg)
             audio_url = None
@@ -1333,7 +1340,6 @@ PYROX_HTML = """<!DOCTYPE html>
             word-break: break-word;
         }
 
-        /* Clean, crisp ChatGPT/Gemini style light-weight AI typography */
         .msg-ai {
             align-self: flex-start;
             width: 100%;
@@ -1439,31 +1445,70 @@ PYROX_HTML = """<!DOCTYPE html>
             fill: rgba(255, 255, 255, 0.92);
         }
 
-        .thinking-dots {
+        /* Quirky Pendulum + Orbit Dots Loader */
+        .thinking-wrap {
             display: inline-flex;
             align-items: center;
-            gap: 7px;
+            gap: 10px;
             padding: 8px 2px;
         }
 
+        .thinking-dots {
+            position: relative;
+            width: 44px;
+            height: 22px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+        }
+
         .thinking-dots span {
+            position: absolute;
             width: 8px;
             height: 8px;
             border-radius: 50%;
-            background-color: var(--text-secondary);
-            animation: twoDotPulse 1s infinite ease-in-out;
+            background-color: #818cf8;
+            box-shadow: 0 0 8px rgba(129, 140, 248, 0.45);
+        }
+
+        .thinking-dots span:nth-child(1) {
+            transform-origin: 22px -6px;
+            animation: pendulumSwingA 1.15s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
         }
 
         .thinking-dots span:nth-child(2) {
-            animation-delay: 0.22s;
+            background-color: #38bdf8;
+            box-shadow: 0 0 8px rgba(56, 189, 248, 0.45);
+            animation: quirkyOrbitB 1.35s cubic-bezier(0.37, 0, 0.63, 1) infinite;
         }
 
-        @keyframes twoDotPulse {
-            0%, 80%, 100% { transform: translateY(0); opacity: 0.35; }
-            40% { transform: translateY(-5px); opacity: 1; }
+        .thinking-label {
+            font-size: 0.88rem;
+            font-weight: 500;
+            color: var(--text-secondary);
+            letter-spacing: 0.01em;
         }
 
-        /* Floating Right-Side Mic Stop Pill (follows viewport while scrolling) */
+        .thinking-wrap.stopped .thinking-dots span {
+            animation: none !important;
+            transform: none !important;
+            opacity: 0.35;
+        }
+
+        @keyframes pendulumSwingA {
+            0%   { transform: translateX(-12px) rotate(28deg) scale(0.95); }
+            50%  { transform: translateX(12px) rotate(-28deg) scale(1.12); }
+            100% { transform: translateX(-12px) rotate(28deg) scale(0.95); }
+        }
+
+        @keyframes quirkyOrbitB {
+            0%   { transform: translate(8px, -4px) scale(0.9); }
+            25%  { transform: translate(0px, 6px) scale(1.15); }
+            50%  { transform: translate(-9px, 2px) scale(0.85); }
+            75%  { transform: translate(-2px, -6px) scale(1.1); }
+            100% { transform: translate(8px, -4px) scale(0.9); }
+        }
+
         .floating-mic-stop {
             position: fixed;
             right: 16px;
@@ -1936,7 +1981,6 @@ PYROX_HTML = """<!DOCTYPE html>
 <body class="pre-login-white">
 <div class="pyrox-fog-layer" aria-hidden="true"></div>
 
-<!-- Floating Right-Side Mic Stop Button (scrolls with screen) -->
 <button type="button" class="floating-mic-stop" id="floatingMicStopBtn" onclick="stopDictationManual(false)">
     <span class="mic-live-dot"></span>
     <span>Stop Mic</span>
@@ -2458,10 +2502,13 @@ PYROX_HTML = """<!DOCTYPE html>
     const MAX_INPUT_CHARS = 12000;
     const MALE_VOICE = "hi-IN-MadhurNeural";
     const MIC_SILENCE_TIMEOUT_MS = 8500;
+    const REQUEST_HARD_TIMEOUT_MS = 25000;
 
     let chatStarted = false;
     let activeAbortController = null;
+    let activeRequestTimer = null;
     let activeTypingTimer = null;
+    let activeLoaderWrap = null;
     let isRequestInFlight = false;
     let selectedModelMode = "Pyrox Only";
     let currentFacingMode = "environment";
@@ -2478,7 +2525,6 @@ PYROX_HTML = """<!DOCTYPE html>
     let tempUploadedAvatarDataUrl = "";
     let currentConversationHistory = [];
 
-    // Cache preloaded TTS audio URLs by response text so clicking Listen plays instantaneously
     const preloadedTtsCache = new Map();
     const preloadingTtsInFlight = new Set();
 
@@ -2493,6 +2539,25 @@ PYROX_HTML = """<!DOCTYPE html>
             <line x1="12" y1="19" x2="12" y2="23"></line>
         </svg>
     `;
+
+    function buildLoaderMarkup(isSearching) {
+        const label = isSearching ? "Web searching ho rahi hai..." : "Soch raha hoon...";
+        return `
+            <div class="thinking-wrap">
+                <div class="thinking-dots"><span></span><span></span></div>
+                <span class="thinking-label">${label}</span>
+            </div>
+        `;
+    }
+
+    function freezeActiveLoader(stopLabel = "Roka gaya.") {
+        if (activeLoaderWrap) {
+            activeLoaderWrap.classList.add("stopped");
+            const lbl = activeLoaderWrap.querySelector(".thinking-label");
+            if (lbl) lbl.textContent = stopLabel;
+            activeLoaderWrap = null;
+        }
+    }
 
     function openImageZoom(src) {
         if (!src) return;
@@ -2580,6 +2645,7 @@ PYROX_HTML = """<!DOCTYPE html>
             syncHeaderAccountUI();
             refreshGreeting();
             triggerInputSlideUp();
+            fetch("/health").catch(() => {});
         }, 60);
     }
 
@@ -2759,7 +2825,7 @@ PYROX_HTML = """<!DOCTYPE html>
         delete banner.dataset.limitAlert;
         if (active) {
             banner.dataset.searching = "1";
-            banner.textContent = "Searching live web...";
+            banner.textContent = "Web searching ho rahi hai...";
             banner.classList.add("show");
         } else {
             delete banner.dataset.searching;
@@ -3089,7 +3155,6 @@ PYROX_HTML = """<!DOCTYPE html>
     }
 
     function handleUserTyping(e) {
-        // Sequence rule: If user starts manually typing while mic is listening, stop mic cleanly
         if (isDictating && e && e.isTrusted) {
             stopDictationManual(false);
         }
@@ -3433,7 +3498,6 @@ PYROX_HTML = """<!DOCTYPE html>
         stage.scrollTop = stage.scrollHeight;
     }
 
-    // Background TTS pre-generator: starts downloading MP3 while words are typing
     async function preloadTtsInBackground(text, listenBtnEl = null) {
         const key = (text || "").trim();
         if (!key || preloadedTtsCache.has(key) || preloadingTtsInFlight.has(key)) {
@@ -3622,7 +3686,6 @@ PYROX_HTML = """<!DOCTYPE html>
         return { row, bodyDiv };
     }
 
-    // Word-by-word smooth streaming renderer
     function streamWordsSmoothly(bodyDiv, fullMarkdownText, onComplete) {
         const stage = document.getElementById("scrollStage");
         const tokens = (fullMarkdownText || "").split(/(\s+)/);
@@ -3700,6 +3763,10 @@ PYROX_HTML = """<!DOCTYPE html>
     }
 
     function stopGeneration() {
+        if (activeRequestTimer) {
+            clearTimeout(activeRequestTimer);
+            activeRequestTimer = null;
+        }
         if (activeAbortController) {
             activeAbortController.abort();
             activeAbortController = null;
@@ -3712,6 +3779,7 @@ PYROX_HTML = """<!DOCTYPE html>
             latestAudioPlayer.pause();
             latestAudioPlayer.currentTime = 0;
         }
+        freezeActiveLoader("Roka gaya.");
         setSearchingBanner(false);
         setGeneratingState(false);
     }
@@ -3758,21 +3826,28 @@ PYROX_HTML = """<!DOCTYPE html>
 
         const historySnapshot = currentConversationHistory.slice(-14);
 
-        const { row, bodyDiv } = appendAIMessage(
-            `<div class="thinking-dots"><span></span><span></span></div>`,
-            "",
-            messageToSend
-        );
-
-        activeAbortController = new AbortController();
-        setGeneratingState(true);
-
         const searchLikely =
             /\b(aaj|kal|today|tomorrow|news|latest|festival|tyohar|weather|price|cost|rate|kitne ka|2025|2026|2027|kab hai|kya chal raha|vs|versus|launch)\b/i.test(
                 messageToSend
             );
 
+        const { row, bodyDiv } = appendAIMessage(
+            buildLoaderMarkup(searchLikely),
+            "",
+            messageToSend
+        );
+        activeLoaderWrap = bodyDiv.querySelector(".thinking-wrap");
+
+        activeAbortController = new AbortController();
+        setGeneratingState(true);
+
         if (searchLikely) setSearchingBanner(true);
+
+        let timedOut = false;
+        activeRequestTimer = setTimeout(() => {
+            timedOut = true;
+            if (activeAbortController) activeAbortController.abort();
+        }, REQUEST_HARD_TIMEOUT_MS);
 
         try {
             const res = await fetch("/api/chat", {
@@ -3794,11 +3869,20 @@ PYROX_HTML = """<!DOCTYPE html>
                 }),
                 signal: activeAbortController.signal,
             });
-            const data = await res.json();
+
+            const rawBody = await res.text();
+            let data = {};
+            try {
+                data = rawBody ? JSON.parse(rawBody) : {};
+            } catch (_) {
+                data = { detail: rawBody || "Invalid server response." };
+            }
+
             setSearchingBanner(false);
+            activeLoaderWrap = null;
 
             if (!res.ok) {
-                bodyDiv.textContent = data.detail || "Request failed.";
+                bodyDiv.textContent = data.detail || `Request failed (${res.status}).`;
                 setGeneratingState(false);
             } else {
                 const reply = data.reply || "";
@@ -3807,7 +3891,6 @@ PYROX_HTML = """<!DOCTYPE html>
                     playAudioFromUrl(data.audio_url);
                 }
 
-                // Start background TTS generation immediately while text streams word-by-word
                 let actionsBarRef = null;
                 preloadTtsInBackground(reply).then((url) => {
                     if (url && actionsBarRef && actionsBarRef._listenBtn) {
@@ -3826,10 +3909,19 @@ PYROX_HTML = """<!DOCTYPE html>
                 });
             }
         } catch (err) {
-            bodyDiv.textContent = err.name === "AbortError" ? "Stopped." : "Connection error.";
+            activeLoaderWrap = null;
+            if (timedOut) {
+                bodyDiv.textContent = "Server ne 25s mein jawab nahi diya (cold start ya slow network). Dobara try karein.";
+            } else {
+                bodyDiv.textContent = err && err.name === "AbortError" ? "Stopped." : "Connection error.";
+            }
             setSearchingBanner(false);
             setGeneratingState(false);
         } finally {
+            if (activeRequestTimer) {
+                clearTimeout(activeRequestTimer);
+                activeRequestTimer = null;
+            }
             activeAbortController = null;
         }
     }
@@ -3843,4 +3935,3 @@ PYROX_HTML = """<!DOCTYPE html>
 </script>
 </body>
 </html>
-"""
