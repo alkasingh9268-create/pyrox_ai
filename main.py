@@ -1,4 +1,5 @@
 import asyncio
+import ast
 import base64
 import datetime
 import io
@@ -15,6 +16,17 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 import requests
+
+# Optional external modules if present in your repo
+try:
+    from maker_engine import run_maker_engine as external_maker_runner
+except Exception:
+    external_maker_runner = None
+
+try:
+    from smart_search_engine import answer_with_web_power as external_search_runner
+except Exception:
+    external_search_runner = None
 
 app = FastAPI(title="Pyrox AI Studio")
 
@@ -96,6 +108,147 @@ def resolve_groq_model() -> str:
     return default_model
 
 
+def call_groq_sync(
+    system_prompt: str,
+    user_prompt: str,
+    history: Optional[List[Dict[str, str]]] = None,
+    temperature: float = 0.45,
+    max_tokens: int = 2600,
+) -> str:
+    model_id = resolve_groq_model()
+    messages_payload: List[Dict[str, str]] = [
+        {"role": "system", "content": system_prompt}
+    ]
+    if history:
+        for turn in history[-12:]:
+            role = turn.get("role", "")
+            content = (turn.get("content") or "").strip()
+            if role in ("user", "assistant") and content:
+                messages_payload.append({"role": role, "content": content[:2000]})
+    messages_payload.append({"role": "user", "content": user_prompt})
+
+    res = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {GROQ_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": model_id,
+            "messages": messages_payload,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        },
+        timeout=35,
+    )
+    if res.status_code != 200:
+        raise RuntimeError(f"Groq API error ({res.status_code}): {res.text[:220]}")
+    return res.json()["choices"][0]["message"]["content"].strip()
+
+
+# ---------------------------------------------------------------------------
+# MAKER ENGINE (Code Generation + Strict Logic/Constraint Checker)
+# ---------------------------------------------------------------------------
+MAKER_INTENT_RE = re.compile(
+    r"\b(write code|generate code|python script|make a script|create a function|build a bot|"
+    r"code likho|script banao|program banao|code bana|fix this code|debug this|fastapi|html page)\b",
+    flags=re.IGNORECASE,
+)
+
+MAKER_GENERATOR_PROMPT = """You are Pyrox's Maker Engine.
+Rules:
+1. If the user's request is unclear or incomplete, ask only 1 short clarifying question.
+2. When clear, output complete, clean, production-ready code with zero bloat.
+3. Strictly respect every condition, math boundary, and forbidden constraint (e.g., no variables, no loops).
+4. If the user's constraints are mathematically or logically impossible (e.g. x > 90 AND x < 10 simultaneously), explain clearly why it is impossible and suggest a valid alternative instead of faking code.
+"""
+
+MAKER_CHECKER_PROMPT = """You are a strict Code, Logic & Constraint Checker.
+Verify ALL of these against the user's request and code:
+1. Math & Logic Feasibility: Is the requirement logically/mathematically possible (no contradictions like x > 90 and x < 10 simultaneously)?
+2. Boundaries & Operators: Do >, <, >=, <= and edge cases match the prompt?
+3. Forbidden Constraints: Did the code avoid everything forbidden (e.g., no variables, no functions, no conditions)?
+4. Real Execution: Does the code genuinely fulfill the request instead of faking or bypassing it?
+
+Reply ONLY in one format (no extra text):
+- PASS
+- FAIL: <one short line with the exact contradiction, constraint violation, or logic bug>
+"""
+
+
+def is_maker_request(message: str) -> bool:
+    return bool(MAKER_INTENT_RE.search(message))
+
+
+def _check_python_syntax(code: str) -> Optional[str]:
+    try:
+        ast.parse(code)
+        return None
+    except SyntaxError as exc:
+        return f"SyntaxError (line {exc.lineno}): {exc.msg}"
+
+
+def _extract_code_block(text: str) -> str:
+    match = re.search(
+        r"```(?:python)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE
+    )
+    if match:
+        return match.group(1).strip()
+    return text.strip()
+
+
+def run_builtin_maker(user_prompt: str) -> str:
+    if external_maker_runner is not None:
+        try:
+            res = external_maker_runner(
+                user_prompt=user_prompt,
+                llm_call=lambda s, u: call_groq_sync(s, u, temperature=0.25, max_tokens=2200),
+                tier="free",
+            )
+            if isinstance(res, dict) and res.get("output"):
+                return str(res["output"])
+        except Exception:
+            pass
+
+    last_feedback = ""
+    for _ in range(2):
+        gen_input = user_prompt
+        if last_feedback:
+            gen_input = (
+                f"Request: {user_prompt}\n"
+                f"Previous issue: {last_feedback}\n"
+                "Fix this issue and provide the clean solution."
+            )
+        raw_reply = call_groq_sync(
+            MAKER_GENERATOR_PROMPT, gen_input, temperature=0.25, max_tokens=2200
+        )
+        code_only = _extract_code_block(raw_reply)
+
+        if "```python" in raw_reply.lower():
+            syn_err = _check_python_syntax(code_only)
+            if syn_err:
+                last_feedback = syn_err
+                continue
+
+        verdict = call_groq_sync(
+            MAKER_CHECKER_PROMPT,
+            f"User requirement:\n{user_prompt}\n\nGenerated output:\n{code_only}",
+            temperature=0.0,
+            max_tokens=120,
+        )
+        if verdict.upper().startswith("PASS"):
+            return raw_reply
+        last_feedback = verdict.replace("FAIL:", "", 1).strip() or "Logic or constraint check failed."
+
+    return (
+        "Impossible or unreliable constraint detected: "
+        f"{last_feedback}\n\nPlease adjust the conflicting condition so I can generate clean code."
+    )
+
+
+# ---------------------------------------------------------------------------
+# ADVANCED WEB SEARCH ENGINE (SerpAPI + Smart Query + Fallback)
+# ---------------------------------------------------------------------------
 def get_special_day_note(dt: datetime.datetime) -> str:
     md = (dt.month, dt.day)
     fixed_days = {
@@ -108,41 +261,35 @@ def get_special_day_note(dt: datetime.datetime) -> str:
     }
     if md in fixed_days:
         return f"Special Day Note: Today is {fixed_days[md]}."
-    return "Special Day Note: Check live search if asking about a lunar/movable festival or today's exact special observance."
+    return "Special Day Note: Use live search results for current events, festivals, or movable dates."
 
 
 def should_search_web(message: str) -> bool:
     q = message.lower().strip()
     if len(q) <= 3:
         return False
+    if is_short_greeting(q):
+        return False
     triggers = [
-        "aaj",
-        "kal",
-        "today",
-        "tomorrow",
-        "news",
-        "latest",
-        "festival",
-        "tyohar",
-        "holiday",
-        "weather",
-        "price",
-        "rate",
-        "score",
-        "2025",
-        "2026",
-        "2027",
-        "current",
-        "kab hai",
-        "kya chal raha",
-        "trend",
-        "update",
-        "who is",
-        "what is",
-        "how much",
-        "api",
+        "aaj", "kal", "today", "tomorrow", "news", "latest", "festival", "tyohar",
+        "holiday", "weather", "price", "cost", "pricing", "rate", "kitne ka", "kitna",
+        "score", "2025", "2026", "2027", "current", "kab hai", "kya chal raha",
+        "trend", "update", "who is", "what is", "how much", "api", "vs", "versus",
+        "compare", "ram", "specs", "model", "launch", "release", "stock", "share",
+        "match", "election", "result", "ceo", "founder", "duniya", "world",
     ]
     return any(t in q for t in triggers)
+
+
+def build_optimized_search_query(user_prompt: str) -> str:
+    cleaned = user_prompt.strip()
+    if (
+        re.search(r"\b(price|cost|pricing|rate|kitne ka|kitna)\b", cleaned, flags=re.I)
+        and "india" not in cleaned.lower()
+        and not any(k in cleaned.lower() for k in ["fal.ai", "fal ai", "openai", "usd", "dollar"])
+    ):
+        return f"{cleaned} India price"
+    return cleaned
 
 
 def search_live_context(query: str) -> str:
@@ -150,40 +297,81 @@ def search_live_context(query: str) -> str:
     today_str = now.strftime("%A, %d %B %Y")
     special_note = get_special_day_note(now)
     base_info = f"Current Date & Time: {today_str} (India). {special_note}"
+    search_q = build_optimized_search_query(query)
 
     if SERP_API_KEY:
         try:
-            encoded = requests.utils.quote(query)
-            url = (
-                f"https://serpapi.com/search.json?q={encoded}"
-                f"&api_key={SERP_API_KEY}&hl=en&gl=in"
+            params = urllib.parse.urlencode(
+                {
+                    "q": search_q,
+                    "api_key": SERP_API_KEY,
+                    "engine": "google",
+                    "hl": "en",
+                    "gl": "in",
+                    "num": 6,
+                }
             )
-            res = requests.get(url, timeout=7)
+            url = f"[https://serpapi.com/search.json](https://serpapi.com/search.json)?{params}"
+            res = requests.get(url, timeout=10)
             if res.status_code == 200:
                 data = res.json()
-                snippets = [
-                    item.get("snippet", "")
-                    for item in data.get("organic_results", [])[:4]
-                    if item.get("snippet")
-                ]
-                if snippets:
-                    return f"{base_info}\nLive Web Search Results: {' | '.join(snippets)}"
+                rich_lines: List[str] = []
+
+                answer_box = data.get("answer_box", {})
+                if isinstance(answer_box, dict):
+                    direct = answer_box.get("answer") or answer_box.get("snippet")
+                    if direct:
+                        rich_lines.append(f"[Direct Answer]: {direct}")
+
+                kg = data.get("knowledge_graph", {})
+                if isinstance(kg, dict):
+                    title = kg.get("title", "")
+                    desc = kg.get("description", "")
+                    if title or desc:
+                        rich_lines.append(f"[Overview - {title}]: {desc}")
+
+                for news in data.get("news_results", [])[:3]:
+                    ntitle = news.get("title", "")
+                    ndate = news.get("date", "")
+                    nsnip = news.get("snippet", "")
+                    if ntitle:
+                        rich_lines.append(f"[News {ndate}] {ntitle}: {nsnip}")
+
+                for item in data.get("organic_results", [])[:5]:
+                    title = item.get("title", "").strip()
+                    snippet = item.get("snippet", "").strip()
+                    ext = (
+                        item.get("rich_snippet", {})
+                        .get("top", {})
+                        .get("detected_extensions", {})
+                    )
+                    price = ext.get("price", "")
+                    line = f"- {title}"
+                    if price:
+                        line += f" (Price: {price})"
+                    if snippet:
+                        line += f": {snippet}"
+                    rich_lines.append(line)
+
+                if rich_lines:
+                    joined = "\n".join(rich_lines[:7])
+                    return f"{base_info}\nSearch Query Used: {search_q}\nLive Web Search Results:\n{joined}"
         except Exception:
             pass
 
     try:
-        ddg_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}"
+        ddg_url = f"[https://html.duckduckgo.com/html/?q=](https://html.duckduckgo.com/html/?q=){urllib.parse.quote(search_q)}"
         res = requests.get(
             ddg_url,
             headers={"User-Agent": "Mozilla/5.0"},
-            timeout=6,
+            timeout=7,
         )
         if res.status_code == 200:
             raw_snippets = re.findall(
                 r'class="result__snippet"[^>]*>(.*?)</a>', res.text, flags=re.S
             )
             cleaned_snips = []
-            for s in raw_snippets[:3]:
+            for s in raw_snippets[:4]:
                 txt = re.sub(r"<[^>]+>", " ", s)
                 txt = re.sub(r"\s+", " ", txt).strip()
                 if txt:
@@ -222,12 +410,13 @@ async def generate_edge_audio(
     text: str, voice_name: str = MALE_VOICE, filename: str = "static/response.mp3"
 ) -> bool:
     try:
-        cleaned = re.sub(r"[*_`#~]+", "", text)
+        cleaned = re.sub(r"```[\s\S]*?```", " code snippet ", text)
+        cleaned = re.sub(r"[*_`#~]+", "", cleaned)
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
         if not cleaned:
             return False
         chosen_voice = voice_name or MALE_VOICE
-        communicate = edge_tts.Communicate(cleaned[:700], chosen_voice, rate="+14%")
+        communicate = edge_tts.Communicate(cleaned[:850], chosen_voice, rate="+14%")
         await communicate.save(filename)
         return True
     except Exception:
@@ -252,31 +441,9 @@ def detect_language_style(message: str) -> str:
     if re.search(r"[\u0900-\u097F]", message):
         return "Hindi (Devanagari) — match user's natural conversational tone"
     hinglish_markers = {
-        "kya",
-        "hai",
-        "hain",
-        "kaise",
-        "kaisa",
-        "batao",
-        "bata",
-        "karo",
-        "karna",
-        "mera",
-        "meri",
-        "aaj",
-        "kal",
-        "nahi",
-        "haan",
-        "bhai",
-        "yaar",
-        "kuch",
-        "kyun",
-        "kab",
-        "kahan",
-        "samjha",
-        "likho",
-        "banado",
-        "bana",
+        "kya", "hai", "hain", "kaise", "kaisa", "batao", "bata", "karo",
+        "karna", "mera", "meri", "aaj", "kal", "nahi", "haan", "bhai",
+        "yaar", "kuch", "kyun", "kab", "kahan", "samjha", "likho", "banado", "bana",
     }
     words = set(re.findall(r"[a-zA-Z']+", message.lower()))
     if len(words.intersection(hinglish_markers)) >= 1:
@@ -323,9 +490,26 @@ async def chat_endpoint(req: ChatRequest):
 
     try:
         model_id = resolve_groq_model()
+
+        # Route dedicated code-generation tasks through Maker Engine + Strict Checker
+        if is_maker_request(user_msg) and not req.image_data_url and not doc_text:
+            maker_reply = await asyncio.to_thread(run_builtin_maker, user_msg)
+            audio_url = None
+            if req.enable_tts:
+                ok = await generate_edge_audio(maker_reply, req.voice or MALE_VOICE, "static/response.mp3")
+                if ok:
+                    audio_url = f"/static/response.mp3?v={int(asyncio.get_event_loop().time() * 1000)}"
+            return {
+                "reply": maker_reply,
+                "audio_url": audio_url,
+                "model": model_id,
+                "searched_web": False,
+                "used_maker": True,
+            }
+
         used_search = should_search_web(user_msg)
         context_block = (
-            search_live_context(user_msg)
+            await asyncio.to_thread(search_live_context, user_msg)
             if used_search
             else f"Current Date: {datetime.datetime.now().strftime('%A, %d %B %Y')} (India). {get_special_day_note(datetime.datetime.now())}"
         )
@@ -358,6 +542,13 @@ async def chat_endpoint(req: ChatRequest):
             else ""
         )
 
+        grounding_rule = (
+            "LIVE SEARCH GROUNDING: Use the provided Live Web Search Results above for prices, specs, dates, and current news. "
+            "Never say 'I do not have internet access' when Live Web Search Results are provided. If a specific sub-variant is missing in results, state only verified numbers from the results."
+            if used_search
+            else ""
+        )
+
         core_persona = (
             "You are Pyrox, an elite, adaptive AI collaborator with unmatched communication skills and deep execution power.\n"
             "CORE OPERATING LAWS (FOLLOW STRICTLY ON EVERY RESPONSE):\n"
@@ -380,19 +571,8 @@ async def chat_endpoint(req: ChatRequest):
         else:
             system_prompt = (
                 f"{core_persona}\n{creator_line}\n{memory_user_line}\n{audience_mode}\n"
-                f"Mode: {req.model_mode}. {context_block} Style: {lang_mode}.{regen_rule}"
+                f"{grounding_rule}\nMode: {req.model_mode}. {context_block} Style: {lang_mode}.{regen_rule}"
             )
-
-        messages_payload: List[Dict[str, str]] = [
-            {"role": "system", "content": system_prompt}
-        ]
-
-        # Keep recent turns bounded so token limits never spike on long sessions
-        for turn in req.history[-14:]:
-            role = turn.get("role", "")
-            content = (turn.get("content") or "").strip()
-            if role in ("user", "assistant") and content:
-                messages_payload.append({"role": role, "content": content[:2200]})
 
         parts = []
         if user_msg:
@@ -405,32 +585,16 @@ async def chat_endpoint(req: ChatRequest):
             )
 
         effective_prompt = "\n\n".join(parts) or "User shared an attachment."
-        messages_payload.append({"role": "user", "content": effective_prompt})
 
-        payload = {
-            "model": model_id,
-            "messages": messages_payload,
-            "temperature": 0.72 if req.regenerate else 0.52,
-            "max_tokens": 220 if short_mode else 2800,
-        }
-
-        res = requests.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {GROQ_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-            timeout=35,
+        reply_text = await asyncio.to_thread(
+            call_groq_sync,
+            system_prompt,
+            effective_prompt,
+            req.history,
+            0.72 if req.regenerate else 0.48,
+            220 if short_mode else 2800,
         )
 
-        if res.status_code != 200:
-            return JSONResponse(
-                status_code=res.status_code,
-                content={"detail": f"Groq API error: {res.text[:250]}"},
-            )
-
-        reply_text = res.json()["choices"][0]["message"]["content"].strip()
         audio_url = None
         if req.enable_tts:
             ok = await generate_edge_audio(reply_text, req.voice or MALE_VOICE, "static/response.mp3")
@@ -471,10 +635,6 @@ async def feedback_endpoint(req: FeedbackRequest):
 
 @app.get("/", response_class=HTMLResponse)
 async def index():
-    # Uses the complete Pyrox UI shell with voice stop control, markdown code copy,
-    # attachment preview, local chat folders, and account modal.
-    with open("index_shell_placeholder", "w") if False else io.StringIO() as _:
-        pass
     return HTMLResponse(content=PYROX_HTML)
 
 
@@ -484,17 +644,20 @@ PYROX_HTML = """<!DOCTYPE html>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
     <title>Pyrox AI</title>
-    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <link rel="preconnect" href="[https://fonts.googleapis.com](https://fonts.googleapis.com)" />
+    <link rel="preconnect" href="[https://fonts.gstatic.com](https://fonts.gstatic.com)" crossorigin />
+    <link href="[https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap](https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap)" rel="stylesheet" />
+    <script src="[https://cdn.jsdelivr.net/npm/marked/marked.min.js](https://cdn.jsdelivr.net/npm/marked/marked.min.js)"></script>
     <style>
         :root {
-            --bg-main: #070709;
-            --bg-surface: #111116;
-            --bg-elevated: #1b1b22;
-            --border-subtle: #2e2e38;
+            --bg-main: #000000;
+            --bg-surface: #0a0a0d;
+            --bg-elevated: #141419;
+            --border-subtle: #24242c;
             --border-user: #6366f1;
-            --text-primary: #f8fafc;
+            --text-primary: #f4f4f6;
             --text-secondary: #cbd5e1;
-            --text-muted: #94a3b8;
+            --text-muted: #8e96a4;
             --accent-upgrade: #2563eb;
             --accent-upgrade-border: #60a5fa;
         }
@@ -516,7 +679,7 @@ PYROX_HTML = """<!DOCTYPE html>
             margin: 0;
             padding: 0;
             box-sizing: border-box;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
             -webkit-tap-highlight-color: transparent;
         }
 
@@ -526,9 +689,10 @@ PYROX_HTML = """<!DOCTYPE html>
             background-color: var(--bg-main);
             color: var(--text-primary);
             overflow: hidden;
-            font-weight: 500;
-            font-size: 16px;
-            transition: background-color 0.85s cubic-bezier(0.22, 1, 0.36, 1), color 0.85s ease;
+            font-weight: 400;
+            font-size: 15.5px;
+            -webkit-font-smoothing: antialiased;
+            transition: background-color 0.55s ease, color 0.55s ease;
         }
 
         body.pre-login-white {
@@ -541,25 +705,18 @@ PYROX_HTML = """<!DOCTYPE html>
             inset: -14%;
             pointer-events: none;
             z-index: 1;
-            opacity: 0.72;
+            opacity: 0.22;
             background:
-                radial-gradient(circle at 28% 26%, rgba(148, 163, 184, 0.24), transparent 46%),
-                radial-gradient(circle at 74% 34%, rgba(100, 116, 139, 0.22), transparent 50%),
-                radial-gradient(circle at 50% 78%, rgba(71, 85, 105, 0.26), transparent 52%);
-            filter: blur(36px);
-            animation: pyroxFogDrift 14s ease-in-out infinite alternate;
-            transition: opacity 0.65s ease, visibility 0.65s ease;
+                radial-gradient(circle at 30% 28%, rgba(99, 102, 241, 0.14), transparent 46%),
+                radial-gradient(circle at 72% 65%, rgba(56, 189, 248, 0.1), transparent 50%);
+            filter: blur(42px);
+            transition: opacity 0.45s ease, visibility 0.45s ease;
         }
 
-        body.chat-active .pyrox-fog-layer {
+        body.chat-active .pyrox-fog-layer,
+        body:not(.pre-login-white) .pyrox-fog-layer {
             opacity: 0 !important;
             visibility: hidden;
-        }
-
-        @keyframes pyroxFogDrift {
-            0% { transform: translate3d(-2%, -2%, 0) scale(1); }
-            50% { transform: translate3d(2.5%, 1.5%, 0) scale(1.04); }
-            100% { transform: translate3d(-1.5%, 2.5%, 0) scale(1.02); }
         }
 
         .pyrox-logo-badge {
@@ -569,7 +726,7 @@ PYROX_HTML = """<!DOCTYPE html>
             background-color: #ffffff;
             border-radius: 26%;
             border: 1px solid rgba(15, 23, 42, 0.14);
-            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
             flex-shrink: 0;
             overflow: hidden;
         }
@@ -746,6 +903,7 @@ PYROX_HTML = """<!DOCTYPE html>
             position: relative;
             overflow: hidden;
             z-index: 2;
+            background-color: var(--bg-main);
         }
 
         .sidebar {
@@ -780,8 +938,8 @@ PYROX_HTML = """<!DOCTYPE html>
         }
 
         .sidebar-title {
-            font-size: 1.16rem;
-            font-weight: 800;
+            font-size: 1.12rem;
+            font-weight: 700;
             color: var(--text-primary);
             padding: 4px 8px 12px 8px;
             border-bottom: 1px solid var(--border-subtle);
@@ -801,8 +959,8 @@ PYROX_HTML = """<!DOCTYPE html>
         .nav-item {
             padding: 11px 12px;
             border-radius: 10px;
-            font-size: 1.02rem;
-            font-weight: 650;
+            font-size: 0.98rem;
+            font-weight: 600;
             color: var(--text-primary);
             cursor: pointer;
             display: flex;
@@ -819,8 +977,8 @@ PYROX_HTML = """<!DOCTYPE html>
         }
 
         .quota-pill {
-            font-size: 0.78rem;
-            font-weight: 700;
+            font-size: 0.76rem;
+            font-weight: 600;
             padding: 3px 8px;
             border-radius: 999px;
             background-color: var(--bg-elevated);
@@ -844,8 +1002,8 @@ PYROX_HTML = """<!DOCTYPE html>
         .model-option {
             padding: 9px 10px;
             border-radius: 8px;
-            font-size: 0.95rem;
-            font-weight: 600;
+            font-size: 0.93rem;
+            font-weight: 500;
             color: var(--text-secondary);
             cursor: pointer;
             display: flex;
@@ -869,8 +1027,8 @@ PYROX_HTML = """<!DOCTYPE html>
         .plain-history-line {
             padding: 8px 6px;
             border-radius: 8px;
-            font-size: 0.94rem;
-            font-weight: 550;
+            font-size: 0.92rem;
+            font-weight: 400;
             color: var(--text-secondary);
             cursor: pointer;
             white-space: nowrap;
@@ -909,8 +1067,8 @@ PYROX_HTML = """<!DOCTYPE html>
             border-radius: 999px;
             background-color: #2563eb;
             color: #ffffff;
-            font-size: 0.92rem;
-            font-weight: 800;
+            font-size: 0.9rem;
+            font-weight: 700;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -926,8 +1084,8 @@ PYROX_HTML = """<!DOCTYPE html>
         }
 
         .profile-url-text {
-            font-size: 0.9rem;
-            font-weight: 650;
+            font-size: 0.88rem;
+            font-weight: 500;
             color: var(--text-primary);
             white-space: nowrap;
             overflow: hidden;
@@ -941,8 +1099,8 @@ PYROX_HTML = """<!DOCTYPE html>
             background-color: var(--accent-upgrade);
             border: 1px solid var(--accent-upgrade-border);
             color: #ffffff;
-            font-size: 0.96rem;
-            font-weight: 750;
+            font-size: 0.94rem;
+            font-weight: 700;
             cursor: pointer;
             display: flex;
             align-items: center;
@@ -958,15 +1116,16 @@ PYROX_HTML = """<!DOCTYPE html>
             flex-direction: column;
             justify-content: space-between;
             position: relative;
+            background-color: var(--bg-main);
         }
 
         .top-bar {
-            height: 60px;
+            height: 58px;
             padding: 0 12px;
             display: flex;
             align-items: center;
             justify-content: space-between;
-            background-color: var(--bg-surface);
+            background-color: var(--bg-main);
             border-bottom: 1px solid var(--border-subtle);
             flex-shrink: 0;
             z-index: 20;
@@ -984,9 +1143,9 @@ PYROX_HTML = """<!DOCTYPE html>
             background-color: var(--bg-elevated);
             border: 1px solid var(--border-subtle);
             color: var(--text-primary);
-            width: 40px;
-            height: 40px;
-            border-radius: 11px;
+            width: 38px;
+            height: 38px;
+            border-radius: 10px;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -999,8 +1158,8 @@ PYROX_HTML = """<!DOCTYPE html>
         }
 
         .brand-heading {
-            font-size: 1.22rem;
-            font-weight: 800;
+            font-size: 1.15rem;
+            font-weight: 700;
             letter-spacing: 0.2px;
             color: var(--text-primary);
             white-space: nowrap;
@@ -1022,8 +1181,8 @@ PYROX_HTML = """<!DOCTYPE html>
             border: 1px solid var(--border-subtle);
             border-radius: 10px;
             padding: 7px 12px;
-            font-size: 0.86rem;
-            font-weight: 700;
+            font-size: 0.85rem;
+            font-weight: 600;
             cursor: pointer;
             white-space: nowrap;
         }
@@ -1036,8 +1195,8 @@ PYROX_HTML = """<!DOCTYPE html>
             background-color: var(--bg-elevated);
             border: 1px solid var(--border-subtle);
             color: var(--text-primary);
-            width: 38px;
-            height: 38px;
+            width: 36px;
+            height: 36px;
             border-radius: 10px;
             display: flex;
             align-items: center;
@@ -1058,7 +1217,7 @@ PYROX_HTML = """<!DOCTYPE html>
             flex-direction: column;
             gap: 2px;
             z-index: 80;
-            box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+            box-shadow: 0 12px 28px rgba(0, 0, 0, 0.75);
         }
 
         .dots-menu.show {
@@ -1066,10 +1225,10 @@ PYROX_HTML = """<!DOCTYPE html>
         }
 
         .dots-item {
-            padding: 11px 12px;
+            padding: 10px 12px;
             border-radius: 8px;
-            font-size: 0.98rem;
-            font-weight: 600;
+            font-size: 0.94rem;
+            font-weight: 500;
             color: var(--text-primary);
             cursor: pointer;
         }
@@ -1081,8 +1240,8 @@ PYROX_HTML = """<!DOCTYPE html>
         .status-strip {
             display: none;
             padding: 8px 14px;
-            font-size: 0.92rem;
-            font-weight: 650;
+            font-size: 0.88rem;
+            font-weight: 500;
             background-color: var(--bg-surface);
             border-bottom: 1px solid var(--border-subtle);
             color: var(--text-secondary);
@@ -1096,10 +1255,11 @@ PYROX_HTML = """<!DOCTYPE html>
             flex: 1;
             min-height: 0;
             overflow-y: auto;
-            padding: 18px 15px;
+            padding: 18px 16px;
             display: flex;
             flex-direction: column;
-            gap: 16px;
+            gap: 18px;
+            background-color: var(--bg-main);
         }
 
         .greeting-center {
@@ -1121,15 +1281,15 @@ PYROX_HTML = """<!DOCTYPE html>
         }
 
         .greeting-logo-title {
-            font-size: 2.1rem;
-            font-weight: 800;
-            letter-spacing: 0.3px;
+            font-size: 2rem;
+            font-weight: 700;
+            letter-spacing: 0.2px;
             color: var(--text-primary);
         }
 
         .greeting-center h1 {
-            font-size: 1.56rem;
-            font-weight: 750;
+            font-size: 1.45rem;
+            font-weight: 600;
             color: var(--text-primary);
             line-height: 1.44;
         }
@@ -1143,13 +1303,13 @@ PYROX_HTML = """<!DOCTYPE html>
         }
 
         .starter-chip {
-            padding: 9px 13px;
+            padding: 9px 14px;
             border-radius: 999px;
             border: 1px solid var(--border-subtle);
             background-color: var(--bg-surface);
             color: var(--text-primary);
-            font-size: 0.9rem;
-            font-weight: 600;
+            font-size: 0.88rem;
+            font-weight: 500;
             cursor: pointer;
         }
 
@@ -1162,83 +1322,117 @@ PYROX_HTML = """<!DOCTYPE html>
 
         .msg-user {
             align-self: flex-end;
-            background-color: var(--bg-elevated);
+            background-color: #18181f;
             color: var(--text-primary);
-            border: 1px solid var(--border-user);
-            border-radius: 16px 16px 4px 16px;
-            padding: 12px 16px;
-            font-size: 1.12rem;
-            font-weight: 550;
-            line-height: 1.62;
+            border: 1px solid #2b2b36;
+            border-radius: 18px 18px 4px 18px;
+            padding: 11px 16px;
+            font-size: 1rem;
+            font-weight: 400;
+            line-height: 1.6;
             word-break: break-word;
         }
 
+        /* Clean, crisp ChatGPT/Gemini style light-weight AI typography */
         .msg-ai {
             align-self: flex-start;
             width: 100%;
-            max-width: 100%;
-            color: var(--text-primary);
-            font-size: 1.14rem;
-            font-weight: 500;
-            line-height: 1.75;
-            padding: 4px 2px;
+            max-width: 780px;
+            color: #ececf1;
+            font-size: 1rem;
+            font-weight: 400;
+            letter-spacing: 0.01em;
+            line-height: 1.72;
+            padding: 2px 2px;
         }
 
         .msg-ai p {
-            margin-bottom: 10px;
+            margin-bottom: 11px;
+        }
+
+        .msg-ai strong {
+            font-weight: 600;
+            color: #ffffff;
+        }
+
+        .msg-ai ul, .msg-ai ol {
+            padding-left: 20px;
+            margin-bottom: 11px;
+        }
+
+        .msg-ai li {
+            margin-bottom: 5px;
         }
 
         .code-block-wrap {
             position: relative;
-            margin: 8px 0 12px 0;
+            margin: 10px 0 14px 0;
         }
 
         .code-copy-btn {
             position: absolute;
             top: 8px;
             right: 8px;
-            padding: 5px 11px;
+            padding: 4px 10px;
             border-radius: 6px;
             border: 1px solid var(--border-subtle);
-            background-color: var(--bg-surface);
+            background-color: #141419;
             color: var(--text-primary);
-            font-size: 0.8rem;
-            font-weight: 700;
+            font-size: 0.78rem;
+            font-weight: 600;
             cursor: pointer;
             z-index: 4;
         }
 
         .msg-ai pre {
-            background-color: var(--bg-elevated);
-            border: 1px solid var(--border-subtle);
+            background-color: #0d0d11;
+            border: 1px solid #22222b;
             border-radius: 10px;
             padding: 14px 12px 12px 12px;
             overflow-x: auto;
-            font-size: 0.96rem;
+            font-size: 0.9rem;
+            line-height: 1.55;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        }
+
+        .msg-ai code {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 0.9em;
         }
 
         .msg-actions {
             display: flex;
             align-items: center;
-            gap: 10px;
-            margin-top: 4px;
+            gap: 8px;
+            margin-top: 2px;
         }
 
         .icon-symbol-btn {
-            width: 36px;
-            height: 36px;
-            border-radius: 9px;
+            width: 34px;
+            height: 34px;
+            border-radius: 8px;
             background: transparent;
             border: none;
-            color: var(--text-secondary);
+            color: var(--text-muted);
             display: inline-flex;
             align-items: center;
             justify-content: center;
             cursor: pointer;
+            transition: color 0.2s ease, background-color 0.2s ease;
+        }
+
+        .icon-symbol-btn:hover {
+            color: var(--text-primary);
+            background-color: var(--bg-elevated);
+        }
+
+        .icon-symbol-btn.tts-ready {
+            color: #60a5fa;
         }
 
         .icon-symbol-btn.liquid-filled {
             color: #ffffff;
+            background-color: #1e293b;
         }
 
         .icon-symbol-btn.liquid-filled svg path {
@@ -1248,13 +1442,13 @@ PYROX_HTML = """<!DOCTYPE html>
         .thinking-dots {
             display: inline-flex;
             align-items: center;
-            gap: 8px;
+            gap: 7px;
             padding: 8px 2px;
         }
 
         .thinking-dots span {
-            width: 10px;
-            height: 10px;
+            width: 8px;
+            height: 8px;
             border-radius: 50%;
             background-color: var(--text-secondary);
             animation: twoDotPulse 1s infinite ease-in-out;
@@ -1265,15 +1459,55 @@ PYROX_HTML = """<!DOCTYPE html>
         }
 
         @keyframes twoDotPulse {
-            0%, 80%, 100% { transform: translateY(0); opacity: 0.4; }
-            40% { transform: translateY(-6px); opacity: 1; }
+            0%, 80%, 100% { transform: translateY(0); opacity: 0.35; }
+            40% { transform: translateY(-5px); opacity: 1; }
+        }
+
+        /* Floating Right-Side Mic Stop Pill (follows viewport while scrolling) */
+        .floating-mic-stop {
+            position: fixed;
+            right: 16px;
+            top: 50%;
+            transform: translateY(-50%) scale(0.9);
+            z-index: 95;
+            display: none;
+            align-items: center;
+            gap: 9px;
+            padding: 11px 15px;
+            border-radius: 999px;
+            background-color: #18181f;
+            border: 1.5px solid #ef4444;
+            color: #ffffff;
+            font-size: 0.88rem;
+            font-weight: 600;
+            cursor: pointer;
+            box-shadow: 0 10px 28px rgba(0, 0, 0, 0.85), 0 0 0 0 rgba(239, 68, 68, 0.55);
+            animation: micPillPulse 1.4s infinite ease-in-out;
+        }
+
+        .floating-mic-stop.show {
+            display: inline-flex;
+        }
+
+        .mic-live-dot {
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            background-color: #ef4444;
+            display: inline-block;
+        }
+
+        @keyframes micPillPulse {
+            0% { transform: translateY(-50%) scale(1); box-shadow: 0 8px 24px rgba(0,0,0,0.85), 0 0 0 0 rgba(239, 68, 68, 0.55); }
+            50% { transform: translateY(-53%) scale(1.04); box-shadow: 0 12px 28px rgba(0,0,0,0.9), 0 0 0 8px rgba(239, 68, 68, 0); }
+            100% { transform: translateY(-50%) scale(1); box-shadow: 0 8px 24px rgba(0,0,0,0.85), 0 0 0 0 rgba(239, 68, 68, 0); }
         }
 
         .bottom-dock {
             flex-shrink: 0;
             width: 100%;
             padding: 8px 10px 8px 10px;
-            background-color: var(--bg-surface);
+            background-color: var(--bg-main);
             border-top: 1px solid var(--border-subtle);
             position: relative;
             z-index: 30;
@@ -1297,8 +1531,8 @@ PYROX_HTML = """<!DOCTYPE html>
             border-radius: 11px;
             background-color: var(--bg-elevated);
             border: 1px solid var(--border-subtle);
-            font-size: 0.88rem;
-            font-weight: 650;
+            font-size: 0.86rem;
+            font-weight: 500;
             color: var(--text-primary);
         }
 
@@ -1314,8 +1548,8 @@ PYROX_HTML = """<!DOCTYPE html>
         }
 
         .attachment-thumb-img {
-            width: 42px;
-            height: 42px;
+            width: 40px;
+            height: 40px;
             object-fit: cover;
             border-radius: 8px;
             border: 1px solid var(--border-user);
@@ -1324,9 +1558,9 @@ PYROX_HTML = """<!DOCTYPE html>
 
         .plus-menu {
             position: absolute;
-            bottom: 98px;
+            bottom: 94px;
             left: 12px;
-            width: 268px;
+            width: 260px;
             background-color: var(--bg-surface);
             border: 1px solid var(--border-subtle);
             border-radius: 14px;
@@ -1335,7 +1569,7 @@ PYROX_HTML = """<!DOCTYPE html>
             flex-direction: column;
             gap: 8px;
             z-index: 70;
-            box-shadow: 0 14px 32px rgba(0, 0, 0, 0.55);
+            box-shadow: 0 14px 32px rgba(0, 0, 0, 0.75);
         }
 
         .plus-menu.show {
@@ -1343,13 +1577,13 @@ PYROX_HTML = """<!DOCTYPE html>
         }
 
         .plus-big-btn {
-            padding: 12px 13px;
+            padding: 11px 13px;
             border-radius: 10px;
             background-color: var(--bg-elevated);
             border: 1px solid var(--border-subtle);
             color: var(--text-primary);
-            font-size: 1rem;
-            font-weight: 650;
+            font-size: 0.95rem;
+            font-weight: 500;
             cursor: pointer;
             display: flex;
             align-items: center;
@@ -1361,16 +1595,16 @@ PYROX_HTML = """<!DOCTYPE html>
             display: flex;
             align-items: center;
             gap: 8px;
-            min-height: 64px;
-            background-color: var(--bg-main);
+            min-height: 60px;
+            background-color: #0e0e13;
             border: 1px solid var(--border-subtle);
             border-radius: 24px;
-            padding: 8px 10px;
+            padding: 7px 10px;
         }
 
         .icon-action-btn {
-            width: 44px;
-            height: 44px;
+            width: 42px;
+            height: 42px;
             border-radius: 13px;
             border: 1px solid var(--border-subtle);
             background-color: var(--bg-elevated);
@@ -1380,8 +1614,8 @@ PYROX_HTML = """<!DOCTYPE html>
             justify-content: center;
             cursor: pointer;
             flex-shrink: 0;
-            font-size: 1.25rem;
-            font-weight: 700;
+            font-size: 1.2rem;
+            font-weight: 600;
         }
 
         .icon-action-btn.open-minus {
@@ -1389,38 +1623,38 @@ PYROX_HTML = """<!DOCTYPE html>
         }
 
         .icon-action-btn.mic-recording {
-            border-color: var(--border-user);
-            background-color: var(--bg-surface);
+            border-color: #ef4444;
+            background-color: #271316;
         }
 
         .curved-stop-square {
-            width: 16px;
-            height: 16px;
+            width: 15px;
+            height: 15px;
             border-radius: 4px;
-            background-color: var(--text-primary);
+            background-color: #ef4444;
             display: inline-block;
         }
 
         .prompt-input {
             flex: 1;
             min-width: 0;
-            min-height: 44px;
+            min-height: 42px;
             max-height: 120px;
             background: transparent;
             border: none;
             outline: none;
             color: var(--text-primary);
-            font-size: 1.1rem;
-            font-weight: 550;
+            font-size: 1rem;
+            font-weight: 400;
             resize: none;
             padding: 9px 4px;
-            line-height: 1.42;
+            line-height: 1.45;
         }
 
         .send-btn, .stop-btn {
-            width: 48px;
-            height: 48px;
-            border-radius: 15px;
+            width: 44px;
+            height: 44px;
+            border-radius: 14px;
             border: none;
             background-color: var(--text-primary);
             color: var(--bg-main);
@@ -1436,8 +1670,8 @@ PYROX_HTML = """<!DOCTYPE html>
             background-color: var(--bg-elevated);
             color: var(--text-primary);
             border: 1px solid var(--border-user);
-            font-size: 1.2rem;
-            font-weight: 800;
+            font-size: 1.15rem;
+            font-weight: 700;
         }
 
         .stop-btn.visible {
@@ -1450,16 +1684,16 @@ PYROX_HTML = """<!DOCTYPE html>
 
         .ai-disclaimer {
             text-align: center;
-            font-size: 0.78rem;
+            font-size: 0.76rem;
             color: var(--text-muted);
             margin-top: 6px;
-            font-weight: 550;
+            font-weight: 400;
         }
 
         .overlay-modal {
             position: fixed;
             inset: 0;
-            background-color: rgba(0, 0, 0, 0.72);
+            background-color: rgba(0, 0, 0, 0.78);
             display: none;
             align-items: center;
             justify-content: center;
@@ -1473,7 +1707,7 @@ PYROX_HTML = """<!DOCTYPE html>
 
         .overlay-modal.camera-sheet {
             align-items: flex-end;
-            background-color: rgba(0, 0, 0, 0.45);
+            background-color: rgba(0, 0, 0, 0.55);
             padding: 0;
         }
 
@@ -1498,9 +1732,9 @@ PYROX_HTML = """<!DOCTYPE html>
             min-height: 70dvh;
             max-height: 85dvh;
             overflow-y: auto;
-            background-color: #18181b;
+            background-color: #121216;
             color: #f8fafc;
-            border: 1px solid #3f3f46;
+            border: 1px solid #2e2e38;
             border-radius: 18px;
             padding: 20px;
             display: flex;
@@ -1518,11 +1752,11 @@ PYROX_HTML = """<!DOCTYPE html>
         .reason-chip {
             padding: 9px 12px;
             border-radius: 10px;
-            border: 1px solid #52525b;
-            background-color: #27272a;
+            border: 1px solid #3f3f46;
+            background-color: #1e1e24;
             color: #f8fafc;
-            font-size: 0.9rem;
-            font-weight: 600;
+            font-size: 0.88rem;
+            font-weight: 500;
             cursor: pointer;
         }
 
@@ -1542,8 +1776,8 @@ PYROX_HTML = """<!DOCTYPE html>
             display: flex;
             align-items: center;
             justify-content: space-between;
-            font-weight: 750;
-            font-size: 1.12rem;
+            font-weight: 700;
+            font-size: 1.08rem;
         }
 
         .close-x {
@@ -1553,13 +1787,13 @@ PYROX_HTML = """<!DOCTYPE html>
             border-radius: 8px;
             padding: 6px 11px;
             cursor: pointer;
-            font-size: 0.9rem;
-            font-weight: 700;
+            font-size: 0.88rem;
+            font-weight: 600;
         }
 
         .field-label {
-            font-size: 0.92rem;
-            font-weight: 650;
+            font-size: 0.9rem;
+            font-weight: 600;
             color: var(--text-secondary);
         }
 
@@ -1570,8 +1804,8 @@ PYROX_HTML = """<!DOCTYPE html>
             color: var(--text-primary);
             border-radius: 10px;
             padding: 11px 12px;
-            font-size: 1rem;
-            font-weight: 550;
+            font-size: 0.98rem;
+            font-weight: 400;
             outline: none;
         }
 
@@ -1581,8 +1815,8 @@ PYROX_HTML = """<!DOCTYPE html>
             color: var(--text-primary);
             border-radius: 10px;
             padding: 11px 13px;
-            font-size: 0.98rem;
-            font-weight: 650;
+            font-size: 0.95rem;
+            font-weight: 600;
             cursor: pointer;
         }
 
@@ -1597,7 +1831,7 @@ PYROX_HTML = """<!DOCTYPE html>
         }
 
         .new-price {
-            font-size: 1.38rem;
+            font-size: 1.35rem;
             font-weight: 800;
             color: var(--text-primary);
         }
@@ -1622,7 +1856,7 @@ PYROX_HTML = """<!DOCTYPE html>
 
         .cam-status-msg {
             color: #e2e8f0;
-            font-size: 0.94rem;
+            font-size: 0.92rem;
             padding: 14px;
             text-align: center;
         }
@@ -1693,14 +1927,20 @@ PYROX_HTML = """<!DOCTYPE html>
             border-radius: 10px;
             background: var(--bg-elevated);
             border: 1px solid var(--border-subtle);
-            font-size: 0.95rem;
-            font-weight: 650;
+            font-size: 0.92rem;
+            font-weight: 500;
             cursor: pointer;
         }
     </style>
 </head>
 <body class="pre-login-white">
 <div class="pyrox-fog-layer" aria-hidden="true"></div>
+
+<!-- Floating Right-Side Mic Stop Button (scrolls with screen) -->
+<button type="button" class="floating-mic-stop" id="floatingMicStopBtn" onclick="stopDictationManual(false)">
+    <span class="mic-live-dot"></span>
+    <span>Stop Mic</span>
+</button>
 
 <svg width="0" height="0" style="position:absolute;visibility:hidden;">
     <defs>
@@ -1902,7 +2142,7 @@ PYROX_HTML = """<!DOCTYPE html>
         <header class="top-bar">
             <div class="top-left">
                 <button type="button" class="menu-toggle-btn" id="burgerBtn" onclick="openSidebar(event)" aria-label="Open menu">
-                    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3">
+                    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
                         <line x1="3" y1="6" x2="21" y2="6"></line>
                         <line x1="3" y1="12" x2="21" y2="12"></line>
                         <line x1="3" y1="18" x2="21" y2="18"></line>
@@ -1946,8 +2186,8 @@ PYROX_HTML = """<!DOCTYPE html>
                 <h1 id="greetingText">Swagatam! How can I assist you today?</h1>
                 <div class="starter-chips-row">
                     <button type="button" class="starter-chip" onclick="useStarterPrompt('Build a complete, ultra-detailed system prompt for my app')">Architect a prompt</button>
-                    <button type="button" class="starter-chip" onclick="useStarterPrompt('Help me write and debug Python code with edge cases')">Coding help</button>
-                    <button type="button" class="starter-chip" onclick="useStarterPrompt('Break down a tough topic into simple steps')">Explain simply</button>
+                    <button type="button" class="starter-chip" onclick="useStarterPrompt('Write a clean Python script with strict edge-case checks')">Coding help</button>
+                    <button type="button" class="starter-chip" onclick="useStarterPrompt('What is the latest price of Samsung Galaxy F14 5G in India?')">Live web search</button>
                 </div>
             </div>
         </section>
@@ -1998,8 +2238,8 @@ PYROX_HTML = """<!DOCTYPE html>
             <div class="input-shell">
                 <button type="button" class="icon-action-btn" id="plusBtn" onclick="togglePlusMenu(event)" title="More actions">+</button>
 
-                <button type="button" class="icon-action-btn" id="micBtn" onclick="toggleDictation(event)" title="Voice input (7s auto-stop)">
-                    <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                <button type="button" class="icon-action-btn" id="micBtn" onclick="toggleDictation(event)" title="Voice input (8s auto-stop)">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
                         <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
                         <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
                         <line x1="12" y1="19" x2="12" y2="23"></line>
@@ -2016,14 +2256,15 @@ PYROX_HTML = """<!DOCTYPE html>
                     autocapitalize="sentences"
                     spellcheck="false"
                     onfocus="handleInputFocus()"
+                    oninput="handleUserTyping(event)"
                     onkeydown="handleInputKeydown(event)"
                 ></textarea>
 
                 <button type="button" class="stop-btn" id="stopGenBtn" onclick="stopGeneration()">■</button>
                 <button type="button" class="send-btn" id="sendBtn" onclick="sendMessage()" aria-label="Send message">
-                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="square" stroke-linejoin="miter">
-                        <line x1="12" y1="20" x2="12" y2="5"></line>
-                        <polyline points="5 12 12 4 19 12"></polyline>
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+                        <line x1="12" y1="19" x2="12" y2="5"></line>
+                        <polyline points="5 12 12 5 19 12"></polyline>
                     </svg>
                 </button>
             </div>
@@ -2177,7 +2418,7 @@ PYROX_HTML = """<!DOCTYPE html>
                 <button type="button" class="reason-chip" onclick="toggleFeedbackReason(this)">Generally bland</button>
                 <button type="button" class="reason-chip" onclick="toggleFeedbackReason(this)">Too harmful action</button>
             </div>
-            <textarea id="feedbackCustomNote" class="field-input" rows="3" placeholder="Additional note (optional)..." style="background-color:#27272a;color:#f8fafc;border-color:#52525b;"></textarea>
+            <textarea id="feedbackCustomNote" class="field-input" rows="3" placeholder="Additional note (optional)..." style="background-color:#1e1e24;color:#f8fafc;border-color:#3f3f46;"></textarea>
         </div>
 
         <button type="button" class="action-btn" style="background-color:#f8fafc;color:#09090b;font-weight:800;font-size:1rem;" onclick="submitBadFeedback()">
@@ -2216,10 +2457,11 @@ PYROX_HTML = """<!DOCTYPE html>
     const WARNING_REMAINING_THRESHOLD = 5;
     const MAX_INPUT_CHARS = 12000;
     const MALE_VOICE = "hi-IN-MadhurNeural";
-    const MIC_SILENCE_TIMEOUT_MS = 7000;
+    const MIC_SILENCE_TIMEOUT_MS = 8500;
 
     let chatStarted = false;
     let activeAbortController = null;
+    let activeTypingTimer = null;
     let isRequestInFlight = false;
     let selectedModelMode = "Pyrox Only";
     let currentFacingMode = "environment";
@@ -2236,12 +2478,16 @@ PYROX_HTML = """<!DOCTYPE html>
     let tempUploadedAvatarDataUrl = "";
     let currentConversationHistory = [];
 
+    // Cache preloaded TTS audio URLs by response text so clicking Listen plays instantaneously
+    const preloadedTtsCache = new Map();
+    const preloadingTtsInFlight = new Set();
+
     let recognition = null;
     let isDictating = false;
     let micSilenceTimer = null;
 
     const MIC_SVG = `
-        <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
             <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
             <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
             <line x1="12" y1="19" x2="12" y2="23"></line>
@@ -2812,8 +3058,8 @@ PYROX_HTML = """<!DOCTYPE html>
                 <h1 id="greetingText"></h1>
                 <div class="starter-chips-row">
                     <button type="button" class="starter-chip" onclick="useStarterPrompt('Build a complete, ultra-detailed system prompt for my app')">Architect a prompt</button>
-                    <button type="button" class="starter-chip" onclick="useStarterPrompt('Help me write and debug Python code with edge cases')">Coding help</button>
-                    <button type="button" class="starter-chip" onclick="useStarterPrompt('Break down a tough topic into simple steps')">Explain simply</button>
+                    <button type="button" class="starter-chip" onclick="useStarterPrompt('Write a clean Python script with strict edge-case checks')">Coding help</button>
+                    <button type="button" class="starter-chip" onclick="useStarterPrompt('What is the latest price of Samsung Galaxy F14 5G in India?')">Live web search</button>
                 </div>
             </div>
         `;
@@ -2842,7 +3088,18 @@ PYROX_HTML = """<!DOCTYPE html>
         }, 120);
     }
 
+    function handleUserTyping(e) {
+        // Sequence rule: If user starts manually typing while mic is listening, stop mic cleanly
+        if (isDictating && e && e.isTrusted) {
+            stopDictationManual(false);
+        }
+        checkInputCharLimit(e?.target?.value || "");
+    }
+
     function handleInputKeydown(e) {
+        if (isDictating && e.isTrusted && e.key.length === 1) {
+            stopDictationManual(false);
+        }
         if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
             sendMessage();
@@ -2969,9 +3226,13 @@ PYROX_HTML = """<!DOCTYPE html>
 
     function setMicButtonAsStopSquare(recording) {
         const micBtn = document.getElementById("micBtn");
+        const floatingPill = document.getElementById("floatingMicStopBtn");
         micBtn.classList.toggle("mic-recording", recording);
         micBtn.innerHTML = recording ? `<span class="curved-stop-square"></span>` : MIC_SVG;
-        micBtn.title = recording ? "Stop dictation" : "Voice input (7s auto-stop)";
+        micBtn.title = recording ? "Stop dictation" : "Voice input";
+        if (floatingPill) {
+            floatingPill.classList.toggle("show", recording);
+        }
     }
 
     function resetMicSilenceTimer() {
@@ -3172,6 +3433,35 @@ PYROX_HTML = """<!DOCTYPE html>
         stage.scrollTop = stage.scrollHeight;
     }
 
+    // Background TTS pre-generator: starts downloading MP3 while words are typing
+    async function preloadTtsInBackground(text, listenBtnEl = null) {
+        const key = (text || "").trim();
+        if (!key || preloadedTtsCache.has(key) || preloadingTtsInFlight.has(key)) {
+            if (preloadedTtsCache.has(key) && listenBtnEl) {
+                listenBtnEl.classList.add("tts-ready");
+            }
+            return preloadedTtsCache.get(key) || null;
+        }
+        preloadingTtsInFlight.add(key);
+        try {
+            const res = await fetch("/api/listen", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ text: key, voice: MALE_VOICE }),
+            });
+            const data = await res.json();
+            if (res.ok && data.audio_url) {
+                preloadedTtsCache.set(key, data.audio_url);
+                if (listenBtnEl) listenBtnEl.classList.add("tts-ready");
+                return data.audio_url;
+            }
+        } catch (_) {
+        } finally {
+            preloadingTtsInFlight.delete(key);
+        }
+        return null;
+    }
+
     async function speakTextOnDemand(text, btnEl) {
         if (!text) return;
         if (latestAudioPlayer && !latestAudioPlayer.paused) {
@@ -3181,22 +3471,13 @@ PYROX_HTML = """<!DOCTYPE html>
             return;
         }
         btnEl.classList.add("liquid-filled");
-        try {
-            const res = await fetch("/api/listen", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ text, voice: MALE_VOICE }),
-            });
-            const data = await res.json();
-            if (res.ok && data.audio_url) {
-                if (latestAudioPlayer) latestAudioPlayer.pause();
-                latestAudioPlayer = new Audio(data.audio_url);
-                latestAudioPlayer.onended = () => btnEl.classList.remove("liquid-filled");
-                latestAudioPlayer.play().catch(() => btnEl.classList.remove("liquid-filled"));
-            } else {
-                btnEl.classList.remove("liquid-filled");
-            }
-        } catch (_) {
+        const cachedUrl = preloadedTtsCache.get(text.trim()) || await preloadTtsInBackground(text, btnEl);
+        if (cachedUrl) {
+            if (latestAudioPlayer) latestAudioPlayer.pause();
+            latestAudioPlayer = new Audio(cachedUrl);
+            latestAudioPlayer.onended = () => btnEl.classList.remove("liquid-filled");
+            latestAudioPlayer.play().catch(() => btnEl.classList.remove("liquid-filled"));
+        } else {
             btnEl.classList.remove("liquid-filled");
         }
     }
@@ -3261,6 +3542,9 @@ PYROX_HTML = """<!DOCTYPE html>
         const listenBtn = document.createElement("button");
         listenBtn.type = "button";
         listenBtn.className = "icon-symbol-btn";
+        if (preloadedTtsCache.has(plainText.trim())) {
+            listenBtn.classList.add("tts-ready");
+        }
         listenBtn.title = "Listen / Stop Audio";
         listenBtn.innerHTML = `
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -3314,6 +3598,7 @@ PYROX_HTML = """<!DOCTYPE html>
         bar.appendChild(listenBtn);
         bar.appendChild(copyBtn);
         bar.appendChild(shareBtn);
+        bar._listenBtn = listenBtn;
         return bar;
     }
 
@@ -3335,6 +3620,37 @@ PYROX_HTML = """<!DOCTYPE html>
         stage.appendChild(row);
         stage.scrollTop = stage.scrollHeight;
         return { row, bodyDiv };
+    }
+
+    // Word-by-word smooth streaming renderer
+    function streamWordsSmoothly(bodyDiv, fullMarkdownText, onComplete) {
+        const stage = document.getElementById("scrollStage");
+        const tokens = (fullMarkdownText || "").split(/(\s+)/);
+        let idx = 0;
+        let currentText = "";
+        const chunkSize = tokens.length > 350 ? 4 : 2;
+
+        if (activeTypingTimer) {
+            clearInterval(activeTypingTimer);
+            activeTypingTimer = null;
+        }
+
+        activeTypingTimer = setInterval(() => {
+            if (idx >= tokens.length) {
+                clearInterval(activeTypingTimer);
+                activeTypingTimer = null;
+                bodyDiv.innerHTML = renderRichMarkdown(fullMarkdownText);
+                attachCodeCopyListeners(bodyDiv);
+                stage.scrollTop = stage.scrollHeight;
+                if (onComplete) onComplete();
+                return;
+            }
+            for (let c = 0; c < chunkSize && idx < tokens.length; c++, idx++) {
+                currentText += tokens[idx];
+            }
+            bodyDiv.innerHTML = renderRichMarkdown(currentText);
+            stage.scrollTop = stage.scrollHeight;
+        }, 24);
     }
 
     function toggleFeedbackReason(chip) {
@@ -3387,6 +3703,10 @@ PYROX_HTML = """<!DOCTYPE html>
         if (activeAbortController) {
             activeAbortController.abort();
             activeAbortController = null;
+        }
+        if (activeTypingTimer) {
+            clearInterval(activeTypingTimer);
+            activeTypingTimer = null;
         }
         if (latestAudioPlayer && !latestAudioPlayer.paused) {
             latestAudioPlayer.pause();
@@ -3448,7 +3768,7 @@ PYROX_HTML = """<!DOCTYPE html>
         setGeneratingState(true);
 
         const searchLikely =
-            /\b(aaj|kal|today|tomorrow|news|latest|festival|tyohar|weather|price|rate|2025|2026|2027|kab hai|kya chal raha)\b/i.test(
+            /\b(aaj|kal|today|tomorrow|news|latest|festival|tyohar|weather|price|cost|rate|kitne ka|2025|2026|2027|kab hai|kya chal raha|vs|versus|launch)\b/i.test(
                 messageToSend
             );
 
@@ -3475,28 +3795,42 @@ PYROX_HTML = """<!DOCTYPE html>
                 signal: activeAbortController.signal,
             });
             const data = await res.json();
+            setSearchingBanner(false);
+
             if (!res.ok) {
                 bodyDiv.textContent = data.detail || "Request failed.";
+                setGeneratingState(false);
             } else {
                 const reply = data.reply || "";
-                bodyDiv.innerHTML = renderRichMarkdown(reply);
-                attachCodeCopyListeners(bodyDiv);
-                row.appendChild(buildResponseActionsBar(reply, messageToSend));
+                if (data.audio_url) {
+                    preloadedTtsCache.set(reply.trim(), data.audio_url);
+                    playAudioFromUrl(data.audio_url);
+                }
 
-                currentConversationHistory.push({ role: "user", content: messageToSend });
-                currentConversationHistory.push({ role: "assistant", content: reply });
-                appendItemToActiveFolder("ai", reply);
+                // Start background TTS generation immediately while text streams word-by-word
+                let actionsBarRef = null;
+                preloadTtsInBackground(reply).then((url) => {
+                    if (url && actionsBarRef && actionsBarRef._listenBtn) {
+                        actionsBarRef._listenBtn.classList.add("tts-ready");
+                    }
+                });
 
-                if (data.audio_url) playAudioFromUrl(data.audio_url);
+                streamWordsSmoothly(bodyDiv, reply, () => {
+                    actionsBarRef = buildResponseActionsBar(reply, messageToSend);
+                    row.appendChild(actionsBarRef);
+
+                    currentConversationHistory.push({ role: "user", content: messageToSend });
+                    currentConversationHistory.push({ role: "assistant", content: reply });
+                    appendItemToActiveFolder("ai", reply);
+                    setGeneratingState(false);
+                });
             }
         } catch (err) {
             bodyDiv.textContent = err.name === "AbortError" ? "Stopped." : "Connection error.";
-        } finally {
-            activeAbortController = null;
             setSearchingBanner(false);
             setGeneratingState(false);
-            const stage = document.getElementById("scrollStage");
-            stage.scrollTop = stage.scrollHeight;
+        } finally {
+            activeAbortController = null;
         }
     }
 
