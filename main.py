@@ -3934,4 +3934,4 @@ PYROX_HTML = """<!DOCTYPE html>
     updateLimitWarningBanner();
 </script>
 </body>
-</html>
+</html>"""
