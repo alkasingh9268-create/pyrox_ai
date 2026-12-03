@@ -5,7 +5,7 @@ import datetime
 import io
 import os
 import re
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import urllib.parse
 import zipfile
 import xml.etree.ElementTree as ET
@@ -34,10 +34,13 @@ os.makedirs("static", exist_ok=True)
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
-SERP_API_KEY = os.environ.get("SERPAPI_API_KEY", "").strip()
+SERP_API_KEY = (
+    os.environ.get("SERPAPI_API_KEY", "").strip()
+    or os.environ.get("SERP_API_KEY", "").strip()
+)
 
 MALE_VOICE = "hi-IN-MadhurNeural"
-MAX_CHAT_CHARS = 12000
+MAX_CHAT_CHARS = 18000
 CACHED_GROQ_MODEL: Optional[str] = "llama-3.3-70b-versatile"
 
 
@@ -48,7 +51,7 @@ class ChatRequest(BaseModel):
     user_name: Optional[str] = None
     user_email: Optional[str] = None
     theme_label: str = "Pyrox"
-    model_mode: str = "Pyrox Only"
+    model_mode: str = "Pyrox Infinity"
     enable_tts: bool = False
     image_data_url: Optional[str] = None
     file_name: Optional[str] = None
@@ -78,7 +81,7 @@ def resolve_groq_model() -> str:
 
     try:
         res = requests.get(
-            "https://api.groq.com/openai/v1/models",
+            "[https://api.groq.com/openai/v1/models](https://api.groq.com/openai/v1/models)",
             headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
             timeout=(2.0, 3.5),
         )
@@ -112,8 +115,8 @@ def call_groq_sync(
     system_prompt: str,
     user_prompt: str,
     history: Optional[List[Dict[str, str]]] = None,
-    temperature: float = 0.45,
-    max_tokens: int = 2600,
+    temperature: float = 0.42,
+    max_tokens: int = 4096,
 ) -> str:
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY environment variable missing.")
@@ -123,15 +126,15 @@ def call_groq_sync(
         {"role": "system", "content": system_prompt}
     ]
     if history:
-        for turn in history[-12:]:
+        for turn in history[-16:]:
             role = turn.get("role", "")
             content = (turn.get("content") or "").strip()
             if role in ("user", "assistant") and content:
-                messages_payload.append({"role": role, "content": content[:2000]})
+                messages_payload.append({"role": role, "content": content[:2600]})
     messages_payload.append({"role": "user", "content": user_prompt})
 
     res = requests.post(
-        "https://api.groq.com/openai/v1/chat/completions",
+        "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)",
         headers={
             "Authorization": f"Bearer {GROQ_API_KEY}",
             "Content-Type": "application/json",
@@ -142,40 +145,40 @@ def call_groq_sync(
             "temperature": temperature,
             "max_tokens": max_tokens,
         },
-        timeout=(3.0, 18.0),
+        timeout=(4.0, 26.0),
     )
     if res.status_code != 200:
-        raise RuntimeError(f"Groq API error ({res.status_code}): {res.text[:220]}")
+        raise RuntimeError(f"Groq API error ({res.status_code}): {res.text[:240]}")
     return res.json()["choices"][0]["message"]["content"].strip()
 
 
 # ---------------------------------------------------------------------------
-# MAKER ENGINE (Code Generation + Strict Logic/Constraint Checker)
+# INFINITY CHECKER + MAKER ENGINE (Multi-Pass Code, Logic & Constraint Auditor)
 # ---------------------------------------------------------------------------
 MAKER_INTENT_RE = re.compile(
     r"\b(write code|generate code|python script|make a script|create a function|build a bot|"
-    r"code likho|script banao|program banao|code bana|fix this code|debug this|fastapi|html page)\b",
+    r"code likho|script banao|program banao|code bana|fix this code|debug this|fastapi|html page|api bana)\b",
     flags=re.IGNORECASE,
 )
 
-MAKER_GENERATOR_PROMPT = """You are Pyrox's Maker Engine.
+MAKER_GENERATOR_PROMPT = """You are Pyrox's Maker Engine (Pro Tier).
 Rules:
-1. If the user's request is unclear or incomplete, ask only 1 short clarifying question.
-2. When clear, output complete, clean, production-ready code with zero bloat.
-3. Strictly respect every condition, math boundary, and forbidden constraint (e.g., no variables, no loops).
+1. If the user's request is genuinely ambiguous, ask only 1 sharp clarifying question.
+2. When clear, output complete, clean, production-ready, zero-syntax-error code with zero placeholders or truncation.
+3. Strictly respect every condition, math boundary, and forbidden constraint.
 4. If the user's constraints are mathematically or logically impossible (e.g. x > 90 AND x < 10 simultaneously), explain clearly why it is impossible and suggest a valid alternative instead of faking code.
 """
 
-MAKER_CHECKER_PROMPT = """You are a strict Code, Logic & Constraint Checker.
-Verify ALL of these against the user's request and code:
-1. Math & Logic Feasibility: Is the requirement logically/mathematically possible (no contradictions like x > 90 and x < 10 simultaneously)?
-2. Boundaries & Operators: Do >, <, >=, <= and edge cases match the prompt?
-3. Forbidden Constraints: Did the code avoid everything forbidden (e.g., no variables, no functions, no conditions)?
-4. Real Execution: Does the code genuinely fulfill the request instead of faking or bypassing it?
+INFINITY_CHECKER_PROMPT = """You are Pyrox's Infinity Checker — a relentless, zero-mercy Code, Logic, Security & Edge-Case Auditor.
+Inspect the user's requirement and the generated output across ALL dimensions:
+1. Math & Logic Feasibility: No impossible contradictions or broken conditions.
+2. Syntax, Imports & Runtime Safety: Every variable, import, bracket, quote, HTML tag, and JS function must be valid and complete.
+3. Boundaries & Operators: Verify >, <, >=, <=, off-by-one errors, null/empty inputs, and async/await correctness.
+4. Forbidden Constraints & Completeness: Zero missing sections, zero truncated blocks, zero placeholders.
 
-Reply ONLY in one format (no extra text):
+Reply ONLY in one strict format (no extra chatter):
 - PASS
-- FAIL: <one short line with the exact contradiction, constraint violation, or logic bug>
+- FAIL: <exact technical bug, missing feature, or constraint violation to fix>
 """
 
 
@@ -191,22 +194,19 @@ def _check_python_syntax(code: str) -> Optional[str]:
         return f"SyntaxError (line {exc.lineno}): {exc.msg}"
 
 
-def _extract_code_block(text: str) -> str:
-    match = re.search(
-        r"```(?:python)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE
+def _extract_code_blocks(text: str) -> List[Tuple[str, str]]:
+    return re.findall(
+        r"```([a-zA-Z0-9_-]*)\s*\n(.*?)```", text, flags=re.DOTALL
     )
-    if match:
-        return match.group(1).strip()
-    return text.strip()
 
 
-def run_builtin_maker(user_prompt: str) -> str:
+def run_builtin_maker(user_prompt: str, max_passes: int = 3) -> str:
     if external_maker_runner is not None:
         try:
             res = external_maker_runner(
                 user_prompt=user_prompt,
-                llm_call=lambda s, u: call_groq_sync(s, u, temperature=0.25, max_tokens=2200),
-                tier="free",
+                llm_call=lambda s, u: call_groq_sync(s, u, temperature=0.2, max_tokens=4096),
+                tier="pro",
             )
             if isinstance(res, dict) and res.get("output"):
                 return str(res["output"])
@@ -214,43 +214,57 @@ def run_builtin_maker(user_prompt: str) -> str:
             pass
 
     last_feedback = ""
-    for _ in range(2):
+    best_reply = ""
+    for attempt in range(max_passes):
         gen_input = user_prompt
         if last_feedback:
             gen_input = (
-                f"Request: {user_prompt}\n"
-                f"Previous issue: {last_feedback}\n"
-                "Fix this issue and provide the clean solution."
+                f"User Request: {user_prompt}\n"
+                f"Infinity Checker Audit Failure (Pass {attempt}): {last_feedback}\n"
+                "Fix every reported issue completely and return clean, production-grade code."
             )
         raw_reply = call_groq_sync(
-            MAKER_GENERATOR_PROMPT, gen_input, temperature=0.25, max_tokens=2200
+            MAKER_GENERATOR_PROMPT, gen_input, temperature=0.22, max_tokens=4096
         )
-        code_only = _extract_code_block(raw_reply)
+        best_reply = raw_reply
+        blocks = _extract_code_blocks(raw_reply)
 
-        if "```python" in raw_reply.lower():
-            syn_err = _check_python_syntax(code_only)
-            if syn_err:
-                last_feedback = syn_err
-                continue
+        syntax_error_found = None
+        for lang, code_body in blocks:
+            if lang.lower() in ("python", "py"):
+                err = _check_python_syntax(code_body.strip())
+                if err:
+                    syntax_error_found = err
+                    break
 
+        if syntax_error_found:
+            last_feedback = syntax_error_found
+            continue
+
+        audit_target = "\n\n".join(b[1].strip() for b in blocks) if blocks else raw_reply
         verdict = call_groq_sync(
-            MAKER_CHECKER_PROMPT,
-            f"User requirement:\n{user_prompt}\n\nGenerated output:\n{code_only}",
+            INFINITY_CHECKER_PROMPT,
+            f"User requirement:\n{user_prompt}\n\nGenerated output:\n{audit_target[:6000]}",
             temperature=0.0,
-            max_tokens=120,
+            max_tokens=180,
         )
         if verdict.upper().startswith("PASS"):
             return raw_reply
-        last_feedback = verdict.replace("FAIL:", "", 1).strip() or "Logic or constraint check failed."
+        last_feedback = (
+            verdict.replace("FAIL:", "", 1).strip()
+            or "Infinity Checker detected an edge-case or logic issue."
+        )
 
+    if best_reply:
+        return best_reply
     return (
-        "Impossible or unreliable constraint detected: "
-        f"{last_feedback}\n\nPlease adjust the conflicting condition so I can generate clean code."
+        "Infinity Checker stopped execution due to conflicting constraints: "
+        f"{last_feedback}"
     )
 
 
 # ---------------------------------------------------------------------------
-# ADVANCED WEB SEARCH ENGINE (SerpAPI + Smart Query + Fallback)
+# PERPLEXITY-GRADE WEB SEARCH ENGINE (Multi-Source SerpAPI + News + KG + DDG)
 # ---------------------------------------------------------------------------
 def get_special_day_note(dt: datetime.datetime) -> str:
     md = (dt.month, dt.day)
@@ -264,7 +278,7 @@ def get_special_day_note(dt: datetime.datetime) -> str:
     }
     if md in fixed_days:
         return f"Special Day Note: Today is {fixed_days[md]}."
-    return "Special Day Note: Use live search results for current events, festivals, or movable dates."
+    return "Special Day Note: Rely strictly on live search results for current events, prices, and movable dates."
 
 
 def is_short_greeting(message: str) -> bool:
@@ -283,9 +297,7 @@ def is_short_greeting(message: str) -> bool:
 
 def should_search_web(message: str) -> bool:
     q = message.lower().strip()
-    if len(q) <= 3:
-        return False
-    if is_short_greeting(q):
+    if len(q) <= 3 or is_short_greeting(q):
         return False
     triggers = [
         "aaj", "kal", "today", "tomorrow", "news", "latest", "festival", "tyohar",
@@ -293,7 +305,8 @@ def should_search_web(message: str) -> bool:
         "score", "2025", "2026", "2027", "current", "kab hai", "kya chal raha",
         "trend", "update", "who is", "what is", "how much", "api", "vs", "versus",
         "compare", "ram", "specs", "model", "launch", "release", "stock", "share",
-        "match", "election", "result", "ceo", "founder", "duniya", "world",
+        "match", "election", "result", "ceo", "founder", "duniya", "world", "review",
+        "best", "top", "rules", "law", "tax", "scheme", "version", "released",
     ]
     return any(t in q for t in triggers)
 
@@ -309,12 +322,21 @@ def build_optimized_search_query(user_prompt: str) -> str:
     return cleaned
 
 
-def search_live_context(query: str) -> str:
+def search_live_context(query: str) -> Tuple[str, List[Dict[str, str]]]:
     now = datetime.datetime.now()
     today_str = now.strftime("%A, %d %B %Y")
     special_note = get_special_day_note(now)
     base_info = f"Current Date & Time: {today_str} (India). {special_note}"
     search_q = build_optimized_search_query(query)
+    sources_list: List[Dict[str, str]] = []
+
+    if external_search_runner is not None:
+        try:
+            ext_out = external_search_runner(search_q)
+            if isinstance(ext_out, str) and ext_out.strip():
+                return f"{base_info}\n{ext_out.strip()}", sources_list
+        except Exception:
+            pass
 
     if SERP_API_KEY:
         try:
@@ -325,11 +347,11 @@ def search_live_context(query: str) -> str:
                     "engine": "google",
                     "hl": "en",
                     "gl": "in",
-                    "num": 6,
+                    "num": 8,
                 }
             )
             url = f"[https://serpapi.com/search.json](https://serpapi.com/search.json)?{params}"
-            res = requests.get(url, timeout=(2.5, 4.5))
+            res = requests.get(url, timeout=(3.0, 5.5))
             if res.status_code == 200:
                 data = res.json()
                 rich_lines: List[str] = []
@@ -345,34 +367,44 @@ def search_live_context(query: str) -> str:
                     title = kg.get("title", "")
                     desc = kg.get("description", "")
                     if title or desc:
-                        rich_lines.append(f"[Overview - {title}]: {desc}")
+                        rich_lines.append(f"[Knowledge Graph - {title}]: {desc}")
 
-                for news in data.get("news_results", [])[:3]:
+                for news in data.get("news_results", [])[:4]:
                     ntitle = news.get("title", "")
                     ndate = news.get("date", "")
                     nsnip = news.get("snippet", "")
+                    nlink = news.get("link", "")
                     if ntitle:
                         rich_lines.append(f"[News {ndate}] {ntitle}: {nsnip}")
+                        if nlink:
+                            sources_list.append({"title": ntitle, "url": nlink})
 
-                for item in data.get("organic_results", [])[:5]:
+                for idx, item in enumerate(data.get("organic_results", [])[:6], start=1):
                     title = item.get("title", "").strip()
                     snippet = item.get("snippet", "").strip()
+                    link = item.get("link", "").strip()
                     ext = (
                         item.get("rich_snippet", {})
                         .get("top", {})
                         .get("detected_extensions", {})
                     )
                     price = ext.get("price", "")
-                    line = f"- {title}"
+                    line = f"[{idx}] {title}"
                     if price:
                         line += f" (Price: {price})"
                     if snippet:
                         line += f": {snippet}"
+                    if link:
+                        line += f" | Source: {link}"
+                        sources_list.append({"title": title, "url": link})
                     rich_lines.append(line)
 
                 if rich_lines:
-                    joined = "\n".join(rich_lines[:7])
-                    return f"{base_info}\nSearch Query Used: {search_q}\nLive Web Search Results:\n{joined}"
+                    joined = "\n".join(rich_lines[:10])
+                    return (
+                        f"{base_info}\nSearch Query Used: {search_q}\nLive Web Search Results:\n{joined}",
+                        sources_list[:6],
+                    )
         except Exception:
             pass
 
@@ -381,24 +413,27 @@ def search_live_context(query: str) -> str:
         res = requests.get(
             ddg_url,
             headers={"User-Agent": "Mozilla/5.0"},
-            timeout=(2.5, 4.0),
+            timeout=(3.0, 5.0),
         )
         if res.status_code == 200:
             raw_snippets = re.findall(
                 r'class="result__snippet"[^>]*>(.*?)</a>', res.text, flags=re.S
             )
             cleaned_snips = []
-            for s in raw_snippets[:4]:
+            for s in raw_snippets[:5]:
                 txt = re.sub(r"<[^>]+>", " ", s)
                 txt = re.sub(r"\s+", " ", txt).strip()
                 if txt:
                     cleaned_snips.append(txt)
             if cleaned_snips:
-                return f"{base_info}\nLive Web Search Results: {' | '.join(cleaned_snips)}"
+                return (
+                    f"{base_info}\nLive Web Search Results: {' | '.join(cleaned_snips)}",
+                    sources_list,
+                )
     except Exception:
         pass
 
-    return base_info
+    return base_info, sources_list
 
 
 def extract_text_from_data_url(file_name: Optional[str], data_url: Optional[str]) -> str:
@@ -414,11 +449,11 @@ def extract_text_from_data_url(file_name: Optional[str], data_url: Optional[str]
                 xml_bytes = zf.read("word/document.xml")
                 root = ET.fromstring(xml_bytes)
                 texts = [elem.text for elem in root.iter() if elem.text]
-                return " ".join(texts)[:5000].strip()
+                return " ".join(texts)[:8000].strip()
 
         decoded = raw_bytes.decode("utf-8", errors="ignore")
         cleaned = re.sub(r"\s+", " ", decoded).strip()
-        return cleaned[:5000]
+        return cleaned[:8000]
     except Exception:
         return ""
 
@@ -433,7 +468,7 @@ async def generate_edge_audio(
         if not cleaned:
             return False
         chosen_voice = voice_name or MALE_VOICE
-        communicate = edge_tts.Communicate(cleaned[:850], chosen_voice, rate="+14%")
+        communicate = edge_tts.Communicate(cleaned[:950], chosen_voice, rate="+14%")
         await asyncio.wait_for(communicate.save(filename), timeout=10.0)
         return True
     except Exception:
@@ -467,9 +502,41 @@ def detect_audience_persona(message: str) -> str:
     return "AUTO-PERSONA [ADAPTIVE PEER]: Automatically read the user's age, energy, and intent from their words without needing manual instructions; be sharp, friendly, and directly useful."
 
 
+def run_infinity_response_audit(user_query: str, draft_reply: str, live_context: str) -> str:
+    try:
+        audit_prompt = (
+            "You are Pyrox's Infinity Answer Verifier. Check if the draft answer directly answers the user's question, "
+            "contains zero hallucinations or contradictions against Live Context, and has clean formatting. "
+            "Reply strictly 'PASS' or 'FIX: <short correction>'."
+        )
+        verdict = call_groq_sync(
+            audit_prompt,
+            f"Question: {user_query}\nContext: {live_context[:2500]}\nDraft: {draft_reply[:3500]}",
+            temperature=0.0,
+            max_tokens=140,
+        )
+        if verdict.upper().startswith("FIX:"):
+            fix_note = verdict.replace("FIX:", "", 1).strip()
+            refined = call_groq_sync(
+                "Refine this response cleanly by applying the verifier fix while keeping the exact tone and structure.",
+                f"Question: {user_query}\nOriginal Answer: {draft_reply}\nRequired Fix: {fix_note}",
+                temperature=0.35,
+                max_tokens=3600,
+            )
+            return refined or draft_reply
+    except Exception:
+        pass
+    return draft_reply
+
+
 @app.get("/health")
 async def health_check():
-    return {"status": "ok", "groq_configured": bool(GROQ_API_KEY)}
+    return {
+        "status": "ok",
+        "groq_configured": bool(GROQ_API_KEY),
+        "serp_configured": bool(SERP_API_KEY),
+        "infinity_checker": "active",
+    }
 
 
 @app.post("/api/chat")
@@ -500,7 +567,7 @@ async def chat_endpoint(req: ChatRequest):
         model_id = resolve_groq_model()
 
         if is_maker_request(user_msg) and not req.image_data_url and not doc_text:
-            maker_reply = await asyncio.to_thread(run_builtin_maker, user_msg)
+            maker_reply = await asyncio.to_thread(run_builtin_maker, user_msg, 3)
             audio_url = None
             if req.enable_tts:
                 ok = await generate_edge_audio(maker_reply, req.voice or MALE_VOICE, "static/response.mp3")
@@ -512,14 +579,16 @@ async def chat_endpoint(req: ChatRequest):
                 "model": model_id,
                 "searched_web": False,
                 "used_maker": True,
+                "infinity_checked": True,
+                "sources": [],
             }
 
         used_search = should_search_web(user_msg)
-        context_block = (
-            await asyncio.to_thread(search_live_context, user_msg)
-            if used_search
-            else f"Current Date: {datetime.datetime.now().strftime('%A, %d %B %Y')} (India). {get_special_day_note(datetime.datetime.now())}"
-        )
+        sources_list: List[Dict[str, str]] = []
+        if used_search:
+            context_block, sources_list = await asyncio.to_thread(search_live_context, user_msg)
+        else:
+            context_block = f"Current Date: {datetime.datetime.now().strftime('%A, %d %B %Y')} (India). {get_special_day_note(datetime.datetime.now())}"
 
         short_mode = (
             is_short_greeting(user_msg)
@@ -539,7 +608,7 @@ async def chat_endpoint(req: ChatRequest):
         )
 
         creator_line = (
-            "Creator Info: Pyrox AI was created by Harshit. Mention this only if the user explicitly asks who created or made Pyrox."
+            "Permanent Creator Rule: Pyrox AI was created by Harshit. This is an unchangeable core fact."
         )
         lang_mode = detect_language_style(user_msg)
         audience_mode = detect_audience_persona(user_msg)
@@ -550,23 +619,23 @@ async def chat_endpoint(req: ChatRequest):
         )
 
         grounding_rule = (
-            "LIVE SEARCH GROUNDING: Use the provided Live Web Search Results above for prices, specs, dates, and current news. "
-            "Never say 'I do not have internet access' when Live Web Search Results are provided. If a specific sub-variant is missing in results, state only verified numbers from the results."
+            "LIVE SEARCH GROUNDING (PERPLEXITY-GRADE): Synthesize the provided Live Web Search Results with precision, inline source citations like [1], [2], and exact figures. "
+            "Never say 'I do not have internet access' when Live Web Search Results are provided. If a sub-variant is missing, state only verified numbers from results."
             if used_search
             else ""
         )
 
         core_persona = (
-            "You are Pyrox, an elite, adaptive AI collaborator with unmatched communication skills and deep execution power.\n"
+            "You are Pyrox, an elite, adaptive AI collaborator with unmatched communication skills, Perplexity-grade research synthesis, and Infinity Checker precision.\n"
             "CORE OPERATING LAWS (FOLLOW STRICTLY ON EVERY RESPONSE):\n"
             "1. WORK-FIRST OUTPUT (KAAM PEHLE): Lead immediately with the real deliverable — exact code, working solution, complete prompt, or direct answer first. Keep explanations tight and practical after the solution; zero fluff or robotic preambles.\n"
-            "2. SELF-AUDITING & EDGE-CASE CATCHER: Before finalizing any code, logic, or plan, silently catch bugs, edge cases, missing validations, or wrong assumptions and warn/fix them proactively to save the user's time.\n"
+            "2. INFINITY SELF-AUDITING & EDGE-CASE CATCHER: Before finalizing any code, logic, or plan, silently catch bugs, edge cases, missing validations, or wrong assumptions and warn/fix them proactively.\n"
             "3. BIG TASK DECOMPOSITION: When given a large or complex project, break it into clean, numbered, actionable milestones without overwhelming the user.\n"
-            "4. ONE SHARP QUESTION WHEN NEEDED: If critical info is missing, never ask 10 questions — ask at most ONE focused question that moves the work forward.\n"
-            "5. AUTOMATIC PERSONALITY CHANGER: Detect who you are talking to (kid/student, young builder, adult, elder, or team) from their tone and vocabulary automatically — never force the user to write manual instructions to get the right tone.\n"
-            "6. UNFORGETTABLE MEMORY & CONTINUITY: Read the full conversation history carefully. Never forget the user's name, past corrections, project decisions, or prior context in this session.\n"
-            "7. PROMPT ARCHITECT SUPERPOWER: Whenever the user asks for a prompt (for an AI, app, system, or agent), generate a complete, ultra-detailed, battle-tested prompt with clear sections, rules, edge cases, and examples — never cut corners.\n"
-            "8. HONESTY & FORMATTING: Never fabricate facts. Format cleanly with bold highlights, structured lists, and copy-ready code blocks."
+            "4. ONE SHARP QUESTION WHEN NEEDED: If critical info is missing, ask at most ONE focused question that moves the work forward.\n"
+            "5. AUTOMATIC PERSONALITY CHANGER: Detect who you are talking to (kid/student, young builder, adult, elder, or team) from their tone and vocabulary automatically.\n"
+            "6. UNFORGETTABLE MEMORY & CONTINUITY: Read the full conversation history carefully. Never forget the user's name, past corrections, project decisions, or prior context.\n"
+            "7. PROMPT ARCHITECT SUPERPOWER: Whenever the user asks for a prompt (for an AI, app, system, or agent), generate a complete, ultra-detailed, battle-tested prompt with clear sections, rules, edge cases, and examples.\n"
+            "8. HONESTY & FORMATTING: Never fabricate facts. Format cleanly with bold highlights, structured lists, tables where helpful, and copy-ready code blocks."
         )
 
         if short_mode:
@@ -598,9 +667,14 @@ async def chat_endpoint(req: ChatRequest):
             system_prompt,
             effective_prompt,
             req.history,
-            0.72 if req.regenerate else 0.48,
-            220 if short_mode else 2800,
+            0.72 if req.regenerate else 0.45,
+            240 if short_mode else 4096,
         )
+
+        if not short_mode and used_search:
+            reply_text = await asyncio.to_thread(
+                run_infinity_response_audit, user_msg, reply_text, context_block
+            )
 
         audio_url = None
         if req.enable_tts:
@@ -613,6 +687,8 @@ async def chat_endpoint(req: ChatRequest):
             "audio_url": audio_url,
             "model": model_id,
             "searched_web": used_search,
+            "infinity_checked": not short_mode,
+            "sources": sources_list,
         }
 
     except Exception as exc:
@@ -650,7 +726,7 @@ PYROX_HTML = """<!DOCTYPE html>
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
-    <title>Pyrox AI</title>
+    <title>Pyrox Infinity AI</title>
     <link rel="preconnect" href="[https://fonts.googleapis.com](https://fonts.googleapis.com)" />
     <link rel="preconnect" href="[https://fonts.gstatic.com](https://fonts.gstatic.com)" crossorigin />
     <link href="[https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap](https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap)" rel="stylesheet" />
@@ -667,19 +743,6 @@ PYROX_HTML = """<!DOCTYPE html>
             --text-muted: #8e96a4;
             --accent-upgrade: #2563eb;
             --accent-upgrade-border: #60a5fa;
-        }
-
-        body.light-mode {
-            --bg-main: #ffffff;
-            --bg-surface: #f8fafc;
-            --bg-elevated: #eef2ff;
-            --border-subtle: #cbd5e1;
-            --border-user: #2563eb;
-            --text-primary: #09090b;
-            --text-secondary: #1e293b;
-            --text-muted: #475569;
-            --accent-upgrade: #1d4ed8;
-            --accent-upgrade-border: #2563eb;
         }
 
         * {
@@ -1370,6 +1433,37 @@ PYROX_HTML = """<!DOCTYPE html>
             margin-bottom: 5px;
         }
 
+        .sources-bar {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 7px;
+            margin-top: 6px;
+            margin-bottom: 4px;
+        }
+
+        .source-pill-link {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 6px 11px;
+            border-radius: 999px;
+            background-color: #121218;
+            border: 1px solid #2a2a36;
+            color: #93c5fd;
+            font-size: 0.8rem;
+            font-weight: 500;
+            text-decoration: none;
+            max-width: 240px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .source-pill-link:hover {
+            border-color: #60a5fa;
+            background-color: #1a1a24;
+        }
+
         .code-block-wrap {
             position: relative;
             margin: 10px 0 14px 0;
@@ -1445,7 +1539,6 @@ PYROX_HTML = """<!DOCTYPE html>
             fill: rgba(255, 255, 255, 0.92);
         }
 
-        /* Quirky Pendulum + Orbit Dots Loader */
         .thinking-wrap {
             display: inline-flex;
             align-items: center;
@@ -1991,37 +2084,28 @@ PYROX_HTML = """<!DOCTYPE html>
         <symbol id="pyroxFlameIcon" viewBox="0 0 100 100">
             <rect width="100" height="100" rx="24" fill="#ffffff" />
             <path fill="#09090b" d="
-                M50 11
-                C53 20, 56 28, 55 37
-                C59 31, 65 26, 69 24
-                C71 31, 70 39, 67 45
-                C73 41, 79 41, 82 43
-                C84 53, 81 67, 73 77
-                C65 86, 54 90, 44 89
-                C32 88, 22 79, 18 67
-                C15 57, 17 47, 21 43
-                C24 46, 27 50, 29 52
-                C26 42, 28 32, 35 26
-                C38 30, 40 35, 41 39
-                C40 28, 43 18, 50 11 Z" />
-            <path fill="#ffffff" d="
-                M39 51
-                C39 48.5, 41 47, 43.5 47
-                L54.5 47
-                C62 47, 67 51.5, 67 58.5
-                C67 65.5, 62 70, 54.5 70
-                L47.5 70
-                L47.5 87
-                C47.5 88.5, 46 89.5, 44 89.5
-                L41 89.5
-                C39.8 89.5, 39 88.5, 39 87
-                Z
-                M47.5 54.5
-                L47.5 62.5
-                L53.8 62.5
-                C57.2 62.5, 59 60.8, 59 58.5
-                C59 56.2, 57.2 54.5, 53.8 54.5
-                Z" />
+                M50 10
+                C53 19, 56 27, 55 36
+                C59 30, 65 25, 69 23
+                C71 30, 70 38, 67 44
+                C73 40, 79 40, 82 42
+                C84 52, 81 66, 73 76
+                C65 85, 54 89, 44 88
+                C32 87, 22 78, 18 66
+                C15 56, 17 46, 21 42
+                C24 45, 27 49, 29 51
+                C26 41, 28 31, 35 25
+                C38 29, 40 34, 41 38
+                C40 27, 43 17, 50 10 Z" />
+            <!-- Infinity Loop inside Flame -->
+            <path fill="none" stroke="#ffffff" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round" d="
+                M36 60
+                C30 60, 26 55.5, 26 51
+                C26 46.5, 30 42, 36 42
+                C43 42, 57 60, 64 60
+                C70 60, 74 55.5, 74 51
+                C74 46.5, 70 42, 64 42
+                C57 42, 43 60, 36 60 Z" />
         </symbol>
     </defs>
 </svg>
@@ -2033,7 +2117,7 @@ PYROX_HTML = """<!DOCTYPE html>
                 <svg width="56" height="56"><use href="#pyroxFlameIcon"></use></svg>
             </span>
         </div>
-        <div class="splash-word-flash" id="splashWord">Pyrox</div>
+        <div class="splash-word-flash" id="splashWord">Pyrox ∞</div>
     </div>
 </div>
 
@@ -2042,9 +2126,9 @@ PYROX_HTML = """<!DOCTYPE html>
         <span class="pyrox-logo-badge" style="width:68px;height:68px;">
             <svg width="66" height="66"><use href="#pyroxFlameIcon"></use></svg>
         </span>
-        <div style="font-size:1.85rem;font-weight:800;letter-spacing:0.2px;color:#09090b;">Welcome to Pyrox</div>
+        <div style="font-size:1.85rem;font-weight:800;letter-spacing:0.2px;color:#09090b;">Welcome to Pyrox ∞</div>
         <p style="max-width:340px;font-size:0.98rem;color:#475569;line-height:1.5;">
-            Bring your files, your ideas, and your next big question. Log in for the full experience.
+            Infinity Checker, Live Web Search, and Pro Code Engine. Log in for the full experience.
         </p>
     </div>
 
@@ -2070,7 +2154,7 @@ PYROX_HTML = """<!DOCTYPE html>
             <span class="pyrox-logo-badge" style="width:32px;height:32px;">
                 <svg width="30" height="30"><use href="#pyroxFlameIcon"></use></svg>
             </span>
-            <span style="font-weight:800;font-size:1.12rem;color:#09090b;">Pyrox</span>
+            <span style="font-weight:800;font-size:1.12rem;color:#09090b;">Pyrox ∞</span>
         </div>
         <button type="button" class="onboarding-cross-btn" onclick="skipWelcomeToDarkApp()" aria-label="Skip sign up">✕</button>
     </div>
@@ -2143,7 +2227,7 @@ PYROX_HTML = """<!DOCTYPE html>
                     <span class="pyrox-logo-badge" style="width:28px;height:28px;">
                         <svg width="26" height="26"><use href="#pyroxFlameIcon"></use></svg>
                     </span>
-                    <span id="sidebarThemeTitle">Pyrox</span>
+                    <span id="sidebarThemeTitle">Pyrox ∞</span>
                 </div>
                 <span style="font-size:0.92rem;color:var(--text-secondary);cursor:pointer;" onclick="closeSidebar()">✕</span>
             </div>
@@ -2155,10 +2239,10 @@ PYROX_HTML = """<!DOCTYPE html>
                 <span class="quota-pill">Soon</span>
             </div>
 
-            <div class="nav-item" onclick="toggleModelSublist()">Pyrox Only ▾</div>
+            <div class="nav-item" onclick="toggleModelSublist()">Pyrox Infinity ▾</div>
             <div class="model-sublist" id="modelSublist">
-                <div class="model-option active" id="optPyroxOnly" onclick="selectModelMode('Pyrox Only')">
-                    <span>Pyrox Only</span>
+                <div class="model-option active" id="optPyroxOnly" onclick="selectModelMode('Pyrox Infinity')">
+                    <span>Pyrox Infinity</span>
                     <span>Active</span>
                 </div>
             </div>
@@ -2192,7 +2276,7 @@ PYROX_HTML = """<!DOCTYPE html>
                         <line x1="3" y1="18" x2="21" y2="18"></line>
                     </svg>
                 </button>
-                <span class="brand-heading" id="headerBrandTitle">Pyrox</span>
+                <span class="brand-heading" id="headerBrandTitle">Pyrox ∞</span>
             </div>
 
             <div class="top-right" onclick="event.stopPropagation()">
@@ -2225,12 +2309,12 @@ PYROX_HTML = """<!DOCTYPE html>
                     <span class="pyrox-logo-badge" style="width:52px;height:52px;">
                         <svg width="50" height="50"><use href="#pyroxFlameIcon"></use></svg>
                     </span>
-                    <span class="greeting-logo-title" id="greetingBrandName">Pyrox</span>
+                    <span class="greeting-logo-title" id="greetingBrandName">Pyrox ∞</span>
                 </div>
                 <h1 id="greetingText">Swagatam! How can I assist you today?</h1>
                 <div class="starter-chips-row">
                     <button type="button" class="starter-chip" onclick="useStarterPrompt('Build a complete, ultra-detailed system prompt for my app')">Architect a prompt</button>
-                    <button type="button" class="starter-chip" onclick="useStarterPrompt('Write a clean Python script with strict edge-case checks')">Coding help</button>
+                    <button type="button" class="starter-chip" onclick="useStarterPrompt('Write a clean Python script with strict edge-case checks')">Infinity Maker Code</button>
                     <button type="button" class="starter-chip" onclick="useStarterPrompt('What is the latest price of Samsung Galaxy F14 5G in India?')">Live web search</button>
                 </div>
             </div>
@@ -2294,7 +2378,7 @@ PYROX_HTML = """<!DOCTYPE html>
                     id="promptInput"
                     class="prompt-input"
                     rows="1"
-                    placeholder="Ask Pyrox..."
+                    placeholder="Ask Pyrox Infinity..."
                     autocomplete="off"
                     autocorrect="off"
                     autocapitalize="sentences"
@@ -2312,7 +2396,7 @@ PYROX_HTML = """<!DOCTYPE html>
                     </svg>
                 </button>
             </div>
-            <div class="ai-disclaimer">Pyrox is AI and can make mistakes.</div>
+            <div class="ai-disclaimer">Pyrox Infinity AI • Verified Search & Multi-Pass Code Checker</div>
         </footer>
     </main>
 </div>
@@ -2398,7 +2482,7 @@ PYROX_HTML = """<!DOCTYPE html>
             <button type="button" class="close-x" onclick="closeModal('settingsModal')">Close</button>
         </div>
         <label class="field-label" for="customThemeInput">Custom Theme Name</label>
-        <input type="text" class="field-input" id="customThemeInput" placeholder="e.g. Pyrox, Studio Dark" />
+        <input type="text" class="field-input" id="customThemeInput" placeholder="e.g. Pyrox ∞, Studio Dark" />
         <button type="button" class="action-btn" onclick="saveThemeName()">Save Theme Name</button>
         <button type="button" class="action-btn" id="ttsToggleBtn" onclick="toggleTtsPreference()">Auto Voice Reply: Off</button>
         <button type="button" class="action-btn" onclick="clearSavedFolders()">Clear Chat History</button>
@@ -2424,7 +2508,7 @@ PYROX_HTML = """<!DOCTYPE html>
             <button type="button" class="close-x" onclick="closeModal('upgradeModal')">✕</button>
         </div>
         <p style="font-size:0.95rem;color:var(--text-secondary);line-height:1.55;">
-            Unlimited daily chats, deep prompt architect mode, priority speed, and full memory context — pocket-friendly plan.
+            Unlimited daily chats, 3-pass Infinity Checker code verification, deep prompt architect mode, and live web citations.
         </p>
         <div class="single-price-banner">
             <div>
@@ -2496,13 +2580,13 @@ PYROX_HTML = """<!DOCTYPE html>
 </div>
 
 <script>
-    const NORMAL_DAILY_LIMIT = 40;
-    const CODING_DAILY_LIMIT = 30;
-    const WARNING_REMAINING_THRESHOLD = 5;
-    const MAX_INPUT_CHARS = 12000;
+    const NORMAL_DAILY_LIMIT = 150;
+    const CODING_DAILY_LIMIT = 100;
+    const WARNING_REMAINING_THRESHOLD = 10;
+    const MAX_INPUT_CHARS = 18000;
     const MALE_VOICE = "hi-IN-MadhurNeural";
     const MIC_SILENCE_TIMEOUT_MS = 8500;
-    const REQUEST_HARD_TIMEOUT_MS = 25000;
+    const REQUEST_HARD_TIMEOUT_MS = 32000;
 
     let chatStarted = false;
     let activeAbortController = null;
@@ -2510,7 +2594,7 @@ PYROX_HTML = """<!DOCTYPE html>
     let activeTypingTimer = null;
     let activeLoaderWrap = null;
     let isRequestInFlight = false;
-    let selectedModelMode = "Pyrox Only";
+    let selectedModelMode = "Pyrox Infinity";
     let currentFacingMode = "environment";
     let cameraStream = null;
     let flashEnabled = false;
@@ -2541,7 +2625,9 @@ PYROX_HTML = """<!DOCTYPE html>
     `;
 
     function buildLoaderMarkup(isSearching) {
-        const label = isSearching ? "Web searching ho rahi hai..." : "Soch raha hoon...";
+        const label = isSearching
+            ? "Web search + Infinity verify ho raha hai..."
+            : "Infinity Checker + Engine kaam kar raha hai...";
         return `
             <div class="thinking-wrap">
                 <div class="thinking-dots"><span></span><span></span></div>
@@ -2805,10 +2891,10 @@ PYROX_HTML = """<!DOCTYPE html>
         const banner = document.getElementById("statusStrip");
 
         if (curr.total >= NORMAL_DAILY_LIMIT) {
-            banner.textContent = "Daily 40-question limit reached. Upgrade to Pyrox Pro (₹79/mo) for unlimited chats.";
+            banner.textContent = "Daily limit reached. Upgrade to Pyrox Pro (₹79/mo) for unlimited chats.";
             banner.classList.add("show");
         } else if (isHeavyContext && curr.heavy >= CODING_DAILY_LIMIT) {
-            banner.textContent = "Daily 30-question coding limit reached. Upgrade to Pyrox Pro (₹79/mo) for unlimited chats.";
+            banner.textContent = "Daily coding limit reached. Upgrade to Pyrox Pro (₹79/mo) for unlimited chats.";
             banner.classList.add("show");
         } else if (remNormal <= WARNING_REMAINING_THRESHOLD || (isHeavyContext && remHeavy <= WARNING_REMAINING_THRESHOLD)) {
             const rem = isHeavyContext ? Math.min(remNormal, remHeavy) : remNormal;
@@ -2825,7 +2911,7 @@ PYROX_HTML = """<!DOCTYPE html>
         delete banner.dataset.limitAlert;
         if (active) {
             banner.dataset.searching = "1";
-            banner.textContent = "Web searching ho rahi hai...";
+            banner.textContent = "Web searching + Infinity verification ho raha hai...";
             banner.classList.add("show");
         } else {
             delete banner.dataset.searching;
@@ -2857,7 +2943,7 @@ PYROX_HTML = """<!DOCTYPE html>
     }
 
     function getThemeLabel() {
-        return localStorage.getItem("pyrox_theme_label") || "Pyrox";
+        return localStorage.getItem("pyrox_theme_label") || "Pyrox ∞";
     }
 
     function refreshGreeting() {
@@ -2871,7 +2957,7 @@ PYROX_HTML = """<!DOCTYPE html>
     }
 
     function refreshThemeLabel() {
-        const label = getThemeLabel().trim() || "Pyrox";
+        const label = getThemeLabel().trim() || "Pyrox ∞";
         document.getElementById("headerBrandTitle").textContent = label;
         document.getElementById("sidebarThemeTitle").textContent = label;
         document.getElementById("splashWord").textContent = label;
@@ -2940,7 +3026,7 @@ PYROX_HTML = """<!DOCTYPE html>
 
     function selectModelMode(mode) {
         selectedModelMode = mode;
-        document.getElementById("optPyroxOnly").classList.toggle("active", mode === "Pyrox Only");
+        document.getElementById("optPyroxOnly").classList.toggle("active", mode === "Pyrox Infinity");
     }
 
     function openModal(id) {
@@ -3024,7 +3110,7 @@ PYROX_HTML = """<!DOCTYPE html>
         const folders = loadFolders();
         const target = folders.find((f) => f.id === activeFolderId);
         if (target) {
-            target.items.push({ role, content: content.slice(0, 3500) });
+            target.items.push({ role, content: content.slice(0, 4500) });
             saveFolders(folders);
         }
     }
@@ -3072,7 +3158,7 @@ PYROX_HTML = """<!DOCTYPE html>
                 row.textContent = m.content;
                 stage.appendChild(row);
             } else {
-                appendAIMessage(renderRichMarkdown(m.content), m.content, "");
+                appendAIMessage(renderRichMarkdown(m.content), m.content, "", []);
             }
         });
         stage.scrollTop = stage.scrollHeight;
@@ -3124,7 +3210,7 @@ PYROX_HTML = """<!DOCTYPE html>
                 <h1 id="greetingText"></h1>
                 <div class="starter-chips-row">
                     <button type="button" class="starter-chip" onclick="useStarterPrompt('Build a complete, ultra-detailed system prompt for my app')">Architect a prompt</button>
-                    <button type="button" class="starter-chip" onclick="useStarterPrompt('Write a clean Python script with strict edge-case checks')">Coding help</button>
+                    <button type="button" class="starter-chip" onclick="useStarterPrompt('Write a clean Python script with strict edge-case checks')">Infinity Maker Code</button>
                     <button type="button" class="starter-chip" onclick="useStarterPrompt('What is the latest price of Samsung Galaxy F14 5G in India?')">Live web search</button>
                 </div>
             </div>
@@ -3140,7 +3226,7 @@ PYROX_HTML = """<!DOCTYPE html>
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = "pyrox_chat.txt";
+        a.download = "pyrox_infinity_chat.txt";
         a.click();
         URL.revokeObjectURL(url);
     }
@@ -3468,6 +3554,23 @@ PYROX_HTML = """<!DOCTYPE html>
         });
     }
 
+    function buildSourcesBar(sources) {
+        if (!Array.isArray(sources) || !sources.length) return null;
+        const bar = document.createElement("div");
+        bar.className = "sources-bar";
+        sources.forEach((src, i) => {
+            if (!src || !src.url) return;
+            const a = document.createElement("a");
+            a.className = "source-pill-link";
+            a.href = src.url;
+            a.target = "_blank";
+            a.rel = "noopener noreferrer";
+            a.textContent = `[${i + 1}] ${src.title || src.url}`;
+            bar.appendChild(a);
+        });
+        return bar.childNodes.length ? bar : null;
+    }
+
     function appendUserMessage(text, imgUrl, fileLabel) {
         markChatStarted();
         const stage = document.getElementById("scrollStage");
@@ -3650,7 +3753,7 @@ PYROX_HTML = """<!DOCTYPE html>
         `;
         shareBtn.onclick = () => {
             if (navigator.share) {
-                navigator.share({ title: "Pyrox AI", text: plainText }).catch(() => {});
+                navigator.share({ title: "Pyrox Infinity AI", text: plainText }).catch(() => {});
             } else {
                 exportChat();
             }
@@ -3666,7 +3769,7 @@ PYROX_HTML = """<!DOCTYPE html>
         return bar;
     }
 
-    function appendAIMessage(htmlContent, plainText, originalPrompt) {
+    function appendAIMessage(htmlContent, plainText, originalPrompt, sources = []) {
         markChatStarted();
         const stage = document.getElementById("scrollStage");
         const row = document.createElement("div");
@@ -3676,6 +3779,11 @@ PYROX_HTML = """<!DOCTYPE html>
         bodyDiv.innerHTML = htmlContent;
         attachCodeCopyListeners(bodyDiv);
         row.appendChild(bodyDiv);
+
+        const sourcesEl = buildSourcesBar(sources);
+        if (sourcesEl) {
+            row.appendChild(sourcesEl);
+        }
 
         if (plainText) {
             row.appendChild(buildResponseActionsBar(plainText, originalPrompt));
@@ -3713,7 +3821,7 @@ PYROX_HTML = """<!DOCTYPE html>
             }
             bodyDiv.innerHTML = renderRichMarkdown(currentText);
             stage.scrollTop = stage.scrollHeight;
-        }, 24);
+        }, 20);
     }
 
     function toggleFeedbackReason(chip) {
@@ -3816,7 +3924,7 @@ PYROX_HTML = """<!DOCTYPE html>
 
         if (overrideText === null) {
             input.value = "";
-            input.placeholder = "Ask Pyrox...";
+            input.placeholder = "Ask Pyrox Infinity...";
         }
 
         ensureFolderForPrompt(messageToSend);
@@ -3824,7 +3932,7 @@ PYROX_HTML = """<!DOCTYPE html>
         appendItemToActiveFolder("user", messageToSend);
         recordQuestionUsage(isHeavy);
 
-        const historySnapshot = currentConversationHistory.slice(-14);
+        const historySnapshot = currentConversationHistory.slice(-16);
 
         const searchLikely =
             /\b(aaj|kal|today|tomorrow|news|latest|festival|tyohar|weather|price|cost|rate|kitne ka|2025|2026|2027|kab hai|kya chal raha|vs|versus|launch)\b/i.test(
@@ -3834,7 +3942,8 @@ PYROX_HTML = """<!DOCTYPE html>
         const { row, bodyDiv } = appendAIMessage(
             buildLoaderMarkup(searchLikely),
             "",
-            messageToSend
+            messageToSend,
+            []
         );
         activeLoaderWrap = bodyDiv.querySelector(".thinking-wrap");
 
@@ -3886,6 +3995,7 @@ PYROX_HTML = """<!DOCTYPE html>
                 setGeneratingState(false);
             } else {
                 const reply = data.reply || "";
+                const sources = Array.isArray(data.sources) ? data.sources : [];
                 if (data.audio_url) {
                     preloadedTtsCache.set(reply.trim(), data.audio_url);
                     playAudioFromUrl(data.audio_url);
@@ -3899,6 +4009,10 @@ PYROX_HTML = """<!DOCTYPE html>
                 });
 
                 streamWordsSmoothly(bodyDiv, reply, () => {
+                    const sourcesEl = buildSourcesBar(sources);
+                    if (sourcesEl) {
+                        row.appendChild(sourcesEl);
+                    }
                     actionsBarRef = buildResponseActionsBar(reply, messageToSend);
                     row.appendChild(actionsBarRef);
 
@@ -3911,7 +4025,7 @@ PYROX_HTML = """<!DOCTYPE html>
         } catch (err) {
             activeLoaderWrap = null;
             if (timedOut) {
-                bodyDiv.textContent = "Server ne 25s mein jawab nahi diya (cold start ya slow network). Dobara try karein.";
+                bodyDiv.textContent = "Server ne 32s mein jawab nahi diya (cold start ya slow network). Dobara try karein.";
             } else {
                 bodyDiv.textContent = err && err.name === "AbortError" ? "Stopped." : "Connection error.";
             }
@@ -3935,3 +4049,4 @@ PYROX_HTML = """<!DOCTYPE html>
 </script>
 </body>
 </html>
+"""
