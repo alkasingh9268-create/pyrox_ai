@@ -50,7 +50,7 @@ class ChatRequest(BaseModel):
     voice: str = MALE_VOICE
     user_name: Optional[str] = None
     user_email: Optional[str] = None
-    theme_label: str = "Pyrox"
+    theme_label: str = "Pyrox ∞"
     model_mode: str = "Pyrox Infinity"
     enable_tts: bool = False
     image_data_url: Optional[str] = None
@@ -81,7 +81,7 @@ def resolve_groq_model() -> str:
 
     try:
         res = requests.get(
-            "[https://api.groq.com/openai/v1/models](https://api.groq.com/openai/v1/models)",
+            "https://api.groq.com/openai/v1/models",
             headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
             timeout=(2.0, 3.5),
         )
@@ -116,7 +116,7 @@ def call_groq_sync(
     user_prompt: str,
     history: Optional[List[Dict[str, str]]] = None,
     temperature: float = 0.42,
-    max_tokens: int = 4096,
+    max_tokens: int = 3500,
 ) -> str:
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY environment variable missing.")
@@ -126,15 +126,15 @@ def call_groq_sync(
         {"role": "system", "content": system_prompt}
     ]
     if history:
-        for turn in history[-16:]:
+        for turn in history[-14:]:
             role = turn.get("role", "")
             content = (turn.get("content") or "").strip()
             if role in ("user", "assistant") and content:
-                messages_payload.append({"role": role, "content": content[:2600]})
+                messages_payload.append({"role": role, "content": content[:2400]})
     messages_payload.append({"role": "user", "content": user_prompt})
 
     res = requests.post(
-        "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)",
+        "https://api.groq.com/openai/v1/chat/completions",
         headers={
             "Authorization": f"Bearer {GROQ_API_KEY}",
             "Content-Type": "application/json",
@@ -166,17 +166,18 @@ Rules:
 1. If the user's request is genuinely ambiguous, ask only 1 sharp clarifying question.
 2. When clear, output complete, clean, production-ready, zero-syntax-error code with zero placeholders or truncation.
 3. Strictly respect every condition, math boundary, and forbidden constraint.
-4. If the user's constraints are mathematically or logically impossible (e.g. x > 90 AND x < 10 simultaneously), explain clearly why it is impossible and suggest a valid alternative instead of faking code.
+4. Keep architecture cost-efficient without unnecessary API loops or bloat.
+5. If constraints are mathematically or logically impossible, explain clearly why and suggest a valid alternative.
 """
 
-INFINITY_CHECKER_PROMPT = """You are Pyrox's Infinity Checker — a relentless, zero-mercy Code, Logic, Security & Edge-Case Auditor.
+INFINITY_CHECKER_PROMPT = """You are Pyrox's Infinity Checker — a relentless Code, Logic, Security & Edge-Case Auditor.
 Inspect the user's requirement and the generated output across ALL dimensions:
 1. Math & Logic Feasibility: No impossible contradictions or broken conditions.
 2. Syntax, Imports & Runtime Safety: Every variable, import, bracket, quote, HTML tag, and JS function must be valid and complete.
 3. Boundaries & Operators: Verify >, <, >=, <=, off-by-one errors, null/empty inputs, and async/await correctness.
 4. Forbidden Constraints & Completeness: Zero missing sections, zero truncated blocks, zero placeholders.
 
-Reply ONLY in one strict format (no extra chatter):
+Reply ONLY in one strict format:
 - PASS
 - FAIL: <exact technical bug, missing feature, or constraint violation to fix>
 """
@@ -205,7 +206,7 @@ def run_builtin_maker(user_prompt: str, max_passes: int = 3) -> str:
         try:
             res = external_maker_runner(
                 user_prompt=user_prompt,
-                llm_call=lambda s, u: call_groq_sync(s, u, temperature=0.2, max_tokens=4096),
+                llm_call=lambda s, u: call_groq_sync(s, u, temperature=0.2, max_tokens=3500),
                 tier="pro",
             )
             if isinstance(res, dict) and res.get("output"):
@@ -224,7 +225,7 @@ def run_builtin_maker(user_prompt: str, max_passes: int = 3) -> str:
                 "Fix every reported issue completely and return clean, production-grade code."
             )
         raw_reply = call_groq_sync(
-            MAKER_GENERATOR_PROMPT, gen_input, temperature=0.22, max_tokens=4096
+            MAKER_GENERATOR_PROMPT, gen_input, temperature=0.22, max_tokens=3500
         )
         best_reply = raw_reply
         blocks = _extract_code_blocks(raw_reply)
@@ -244,9 +245,9 @@ def run_builtin_maker(user_prompt: str, max_passes: int = 3) -> str:
         audit_target = "\n\n".join(b[1].strip() for b in blocks) if blocks else raw_reply
         verdict = call_groq_sync(
             INFINITY_CHECKER_PROMPT,
-            f"User requirement:\n{user_prompt}\n\nGenerated output:\n{audit_target[:6000]}",
+            f"User requirement:\n{user_prompt}\n\nGenerated output:\n{audit_target[:5500]}",
             temperature=0.0,
-            max_tokens=180,
+            max_tokens=160,
         )
         if verdict.upper().startswith("PASS"):
             return raw_reply
@@ -284,14 +285,7 @@ def get_special_day_note(dt: datetime.datetime) -> str:
 def is_short_greeting(message: str) -> bool:
     normalized = re.sub(r"[^a-zA-Z\s]", "", message).strip().lower()
     return normalized in {
-        "hi",
-        "hii",
-        "hiii",
-        "hey",
-        "hello",
-        "namaste",
-        "yo",
-        "sup",
+        "hi", "hii", "hiii", "hey", "hello", "namaste", "yo", "sup",
     }
 
 
@@ -350,7 +344,7 @@ def search_live_context(query: str) -> Tuple[str, List[Dict[str, str]]]:
                     "num": 8,
                 }
             )
-            url = f"[https://serpapi.com/search.json](https://serpapi.com/search.json)?{params}"
+            url = f"https://serpapi.com/search.json?{params}"
             res = requests.get(url, timeout=(3.0, 5.5))
             if res.status_code == 200:
                 data = res.json()
@@ -409,7 +403,7 @@ def search_live_context(query: str) -> Tuple[str, List[Dict[str, str]]]:
             pass
 
     try:
-        ddg_url = f"[https://html.duckduckgo.com/html/?q=](https://html.duckduckgo.com/html/?q=){urllib.parse.quote(search_q)}"
+        ddg_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(search_q)}"
         res = requests.get(
             ddg_url,
             headers={"User-Agent": "Mozilla/5.0"},
@@ -521,7 +515,7 @@ def run_infinity_response_audit(user_query: str, draft_reply: str, live_context:
                 "Refine this response cleanly by applying the verifier fix while keeping the exact tone and structure.",
                 f"Question: {user_query}\nOriginal Answer: {draft_reply}\nRequired Fix: {fix_note}",
                 temperature=0.35,
-                max_tokens=3600,
+                max_tokens=3200,
             )
             return refined or draft_reply
     except Exception:
@@ -626,7 +620,7 @@ async def chat_endpoint(req: ChatRequest):
         )
 
         core_persona = (
-            "You are Pyrox, an elite, adaptive AI collaborator with unmatched communication skills, Perplexity-grade research synthesis, and Infinity Checker precision.\n"
+            "You are Pyrox ∞, an elite, adaptive AI collaborator with unmatched communication skills, Perplexity-grade research synthesis, and Infinity Checker precision.\n"
             "CORE OPERATING LAWS (FOLLOW STRICTLY ON EVERY RESPONSE):\n"
             "1. WORK-FIRST OUTPUT (KAAM PEHLE): Lead immediately with the real deliverable — exact code, working solution, complete prompt, or direct answer first. Keep explanations tight and practical after the solution; zero fluff or robotic preambles.\n"
             "2. INFINITY SELF-AUDITING & EDGE-CASE CATCHER: Before finalizing any code, logic, or plan, silently catch bugs, edge cases, missing validations, or wrong assumptions and warn/fix them proactively.\n"
@@ -635,7 +629,7 @@ async def chat_endpoint(req: ChatRequest):
             "5. AUTOMATIC PERSONALITY CHANGER: Detect who you are talking to (kid/student, young builder, adult, elder, or team) from their tone and vocabulary automatically.\n"
             "6. UNFORGETTABLE MEMORY & CONTINUITY: Read the full conversation history carefully. Never forget the user's name, past corrections, project decisions, or prior context.\n"
             "7. PROMPT ARCHITECT SUPERPOWER: Whenever the user asks for a prompt (for an AI, app, system, or agent), generate a complete, ultra-detailed, battle-tested prompt with clear sections, rules, edge cases, and examples.\n"
-            "8. HONESTY & FORMATTING: Never fabricate facts. Format cleanly with bold highlights, structured lists, tables where helpful, and copy-ready code blocks."
+            "8. HONESTY, REALISM & FORMATTING: Never fabricate facts or hype fake abilities. Format cleanly with bold highlights, structured lists, tables where helpful, and copy-ready code blocks."
         )
 
         if short_mode:
@@ -668,7 +662,7 @@ async def chat_endpoint(req: ChatRequest):
             effective_prompt,
             req.history,
             0.72 if req.regenerate else 0.45,
-            240 if short_mode else 4096,
+            240 if short_mode else 3500,
         )
 
         if not short_mode and used_search:
@@ -727,10 +721,10 @@ PYROX_HTML = """<!DOCTYPE html>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content" />
     <title>Pyrox Infinity AI</title>
-    <link rel="preconnect" href="[https://fonts.googleapis.com](https://fonts.googleapis.com)" />
-    <link rel="preconnect" href="[https://fonts.gstatic.com](https://fonts.gstatic.com)" crossorigin />
-    <link href="[https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap](https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap)" rel="stylesheet" />
-    <script src="[https://cdn.jsdelivr.net/npm/marked/marked.min.js](https://cdn.jsdelivr.net/npm/marked/marked.min.js)"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
     <style>
         :root {
             --bg-main: #000000;
@@ -795,7 +789,7 @@ PYROX_HTML = """<!DOCTYPE html>
             justify-content: center;
             background-color: #ffffff;
             border-radius: 26%;
-            border: 1px solid rgba(15, 23, 42, 0.14);
+            border: 1px solid rgba(15, 23, 42, 0.16);
             box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
             flex-shrink: 0;
             overflow: hidden;
@@ -1321,6 +1315,7 @@ PYROX_HTML = """<!DOCTYPE html>
             display: block;
         }
 
+        /* Center Horizontally + Vertically */
         .scroll-stage {
             flex: 1;
             min-height: 0;
@@ -1336,10 +1331,13 @@ PYROX_HTML = """<!DOCTYPE html>
             margin: auto;
             text-align: center;
             max-width: 560px;
+            width: 100%;
+            min-height: 55dvh;
             padding: 20px 10px;
             display: flex;
             flex-direction: column;
             align-items: center;
+            justify-content: center;
             gap: 14px;
         }
 
@@ -1469,10 +1467,16 @@ PYROX_HTML = """<!DOCTYPE html>
             margin: 10px 0 14px 0;
         }
 
-        .code-copy-btn {
+        .code-toolbar {
             position: absolute;
             top: 8px;
             right: 8px;
+            display: flex;
+            gap: 6px;
+            z-index: 4;
+        }
+
+        .code-copy-btn {
             padding: 4px 10px;
             border-radius: 6px;
             border: 1px solid var(--border-subtle);
@@ -1481,14 +1485,13 @@ PYROX_HTML = """<!DOCTYPE html>
             font-size: 0.78rem;
             font-weight: 600;
             cursor: pointer;
-            z-index: 4;
         }
 
         .msg-ai pre {
             background-color: #0d0d11;
             border: 1px solid #22222b;
             border-radius: 10px;
-            padding: 14px 12px 12px 12px;
+            padding: 36px 12px 12px 12px;
             overflow-x: auto;
             font-size: 0.9rem;
             line-height: 1.55;
@@ -1864,6 +1867,42 @@ PYROX_HTML = """<!DOCTYPE html>
             color: var(--text-primary);
         }
 
+        .canvas-modal-box {
+            width: 100%;
+            max-width: 780px;
+            height: 82dvh;
+            background-color: var(--bg-surface);
+            border: 1px solid var(--border-subtle);
+            border-radius: 18px;
+            padding: 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+
+        .canvas-editor-area {
+            flex: 1;
+            width: 100%;
+            background-color: #0b0b0f;
+            color: #f4f4f6;
+            border: 1px solid var(--border-subtle);
+            border-radius: 12px;
+            padding: 12px;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 0.92rem;
+            resize: none;
+            outline: none;
+        }
+
+        .canvas-preview-frame {
+            flex: 1;
+            width: 100%;
+            background-color: #ffffff;
+            border: 1px solid var(--border-subtle);
+            border-radius: 12px;
+            display: none;
+        }
+
         .feedback-box {
             width: 100%;
             max-width: 480px;
@@ -2079,33 +2118,19 @@ PYROX_HTML = """<!DOCTYPE html>
     <span>Stop Mic</span>
 </button>
 
+<!-- Clean Black Infinity (∞) Icon — No Flame -->
 <svg width="0" height="0" style="position:absolute;visibility:hidden;">
     <defs>
-        <symbol id="pyroxFlameIcon" viewBox="0 0 100 100">
+        <symbol id="pyroxInfinityIcon" viewBox="0 0 100 100">
             <rect width="100" height="100" rx="24" fill="#ffffff" />
-            <path fill="#09090b" d="
-                M50 10
-                C53 19, 56 27, 55 36
-                C59 30, 65 25, 69 23
-                C71 30, 70 38, 67 44
-                C73 40, 79 40, 82 42
-                C84 52, 81 66, 73 76
-                C65 85, 54 89, 44 88
-                C32 87, 22 78, 18 66
-                C15 56, 17 46, 21 42
-                C24 45, 27 49, 29 51
-                C26 41, 28 31, 35 25
-                C38 29, 40 34, 41 38
-                C40 27, 43 17, 50 10 Z" />
-            <!-- Infinity Loop inside Flame -->
-            <path fill="none" stroke="#ffffff" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round" d="
-                M36 60
-                C30 60, 26 55.5, 26 51
-                C26 46.5, 30 42, 36 42
-                C43 42, 57 60, 64 60
-                C70 60, 74 55.5, 74 51
-                C74 46.5, 70 42, 64 42
-                C57 42, 43 60, 36 60 Z" />
+            <path fill="none" stroke="#09090b" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round" d="
+                M31 63
+                C22 63, 16 57.5, 16 50
+                C16 42.5, 22 37, 31 37
+                C42 37, 58 63, 69 63
+                C78 63, 84 57.5, 84 50
+                C84 42.5, 78 37, 69 37
+                C58 37, 42 63, 31 63 Z" />
         </symbol>
     </defs>
 </svg>
@@ -2114,7 +2139,7 @@ PYROX_HTML = """<!DOCTYPE html>
     <div class="splash-stage">
         <div class="splash-star-wrap">
             <span class="pyrox-logo-badge" style="width:58px;height:58px;">
-                <svg width="56" height="56"><use href="#pyroxFlameIcon"></use></svg>
+                <svg width="56" height="56"><use href="#pyroxInfinityIcon"></use></svg>
             </span>
         </div>
         <div class="splash-word-flash" id="splashWord">Pyrox ∞</div>
@@ -2124,7 +2149,7 @@ PYROX_HTML = """<!DOCTYPE html>
 <div class="pyrox-welcome-screen" id="pyroxWelcomeScreen">
     <div style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:14px;padding:16px;">
         <span class="pyrox-logo-badge" style="width:68px;height:68px;">
-            <svg width="66" height="66"><use href="#pyroxFlameIcon"></use></svg>
+            <svg width="66" height="66"><use href="#pyroxInfinityIcon"></use></svg>
         </span>
         <div style="font-size:1.85rem;font-weight:800;letter-spacing:0.2px;color:#09090b;">Welcome to Pyrox ∞</div>
         <p style="max-width:340px;font-size:0.98rem;color:#475569;line-height:1.5;">
@@ -2152,7 +2177,7 @@ PYROX_HTML = """<!DOCTYPE html>
     <div class="onboarding-top-row">
         <div style="display:flex;align-items:center;gap:9px;">
             <span class="pyrox-logo-badge" style="width:32px;height:32px;">
-                <svg width="30" height="30"><use href="#pyroxFlameIcon"></use></svg>
+                <svg width="30" height="30"><use href="#pyroxInfinityIcon"></use></svg>
             </span>
             <span style="font-weight:800;font-size:1.12rem;color:#09090b;">Pyrox ∞</span>
         </div>
@@ -2192,7 +2217,7 @@ PYROX_HTML = """<!DOCTYPE html>
     <div class="modal-box" style="background-color:#ffffff;color:#09090b;border-radius:20px;padding:22px 18px;max-width:390px;" onclick="event.stopPropagation()">
         <div style="display:flex;flex-direction:column;align-items:center;text-align:center;gap:6px;">
             <span class="pyrox-logo-badge" style="width:40px;height:40px;">
-                <svg width="38" height="38"><use href="#pyroxFlameIcon"></use></svg>
+                <svg width="38" height="38"><use href="#pyroxInfinityIcon"></use></svg>
             </span>
             <div style="font-size:1.35rem;font-weight:700;color:#0f172a;">Choose an account</div>
             <div style="font-size:0.9rem;color:#475569;">to continue to Pyrox</div>
@@ -2225,7 +2250,7 @@ PYROX_HTML = """<!DOCTYPE html>
             <div class="sidebar-title">
                 <div class="sidebar-brand-group">
                     <span class="pyrox-logo-badge" style="width:28px;height:28px;">
-                        <svg width="26" height="26"><use href="#pyroxFlameIcon"></use></svg>
+                        <svg width="26" height="26"><use href="#pyroxInfinityIcon"></use></svg>
                     </span>
                     <span id="sidebarThemeTitle">Pyrox ∞</span>
                 </div>
@@ -2233,6 +2258,11 @@ PYROX_HTML = """<!DOCTYPE html>
             </div>
 
             <div class="nav-item" onclick="newChat(); closeSidebar();">+ New Chat</div>
+
+            <div class="nav-item" onclick="openCanvasEditor(''); closeSidebar();">
+                <span>Canvas Studio</span>
+                <span class="quota-pill">Live</span>
+            </div>
 
             <div class="nav-item" onclick="openModal('videoModal'); closeSidebar();">
                 <span>Video</span>
@@ -2292,6 +2322,7 @@ PYROX_HTML = """<!DOCTYPE html>
                 </button>
 
                 <div class="dots-menu" id="dotsMenu">
+                    <div class="dots-item" onclick="openCanvasEditor(''); closeDotsMenu();">Open Canvas</div>
                     <div class="dots-item" onclick="openModal('upgradeModal'); closeDotsMenu();">Upgrade (₹79/mo)</div>
                     <div class="dots-item" onclick="newChat(); closeDotsMenu();">Clear Chat</div>
                     <div class="dots-item" onclick="exportChat(); closeDotsMenu();">Export Chat</div>
@@ -2307,7 +2338,7 @@ PYROX_HTML = """<!DOCTYPE html>
             <div class="greeting-center" id="greetingBox">
                 <div class="greeting-logo-row">
                     <span class="pyrox-logo-badge" style="width:52px;height:52px;">
-                        <svg width="50" height="50"><use href="#pyroxFlameIcon"></use></svg>
+                        <svg width="50" height="50"><use href="#pyroxInfinityIcon"></use></svg>
                     </span>
                     <span class="greeting-logo-title" id="greetingBrandName">Pyrox ∞</span>
                 </div>
@@ -2352,7 +2383,7 @@ PYROX_HTML = """<!DOCTYPE html>
                     </svg>
                     <span>Drive</span>
                 </button>
-                <button type="button" class="plus-big-btn" onclick="promptCanvasMode()">
+                <button type="button" class="plus-big-btn" onclick="openCanvasEditor(''); closePlusMenu();">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                         <path d="M12 20h9"></path>
                         <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path>
@@ -2399,6 +2430,23 @@ PYROX_HTML = """<!DOCTYPE html>
             <div class="ai-disclaimer">Pyrox Infinity AI • Verified Search & Multi-Pass Code Checker</div>
         </footer>
     </main>
+</div>
+
+<!-- Canvas Studio Modal -->
+<div class="overlay-modal" id="canvasModal" onclick="closeModal('canvasModal')">
+    <div class="canvas-modal-box" onclick="event.stopPropagation()">
+        <div class="modal-head">
+            <span>Pyrox Canvas Studio</span>
+            <div style="display:flex;gap:6px;">
+                <button type="button" class="close-x" id="canvasTogglePreviewBtn" onclick="toggleCanvasPreview()">Preview HTML</button>
+                <button type="button" class="close-x" onclick="copyCanvasCode(this)">Copy</button>
+                <button type="button" class="close-x" onclick="downloadCanvasFile()">Download</button>
+                <button type="button" class="close-x" onclick="closeModal('canvasModal')">✕</button>
+            </div>
+        </div>
+        <textarea id="canvasEditorArea" class="canvas-editor-area" placeholder="Paste or edit code / draft here..."></textarea>
+        <iframe id="canvasPreviewFrame" class="canvas-preview-frame" sandbox="allow-scripts"></iframe>
+    </div>
 </div>
 
 <div class="overlay-modal" id="googleModal" onclick="closeModal('googleModal')">
@@ -2608,6 +2656,7 @@ PYROX_HTML = """<!DOCTYPE html>
     let activeDislikeBtn = null;
     let tempUploadedAvatarDataUrl = "";
     let currentConversationHistory = [];
+    let canvasPreviewOpen = false;
 
     const preloadedTtsCache = new Map();
     const preloadingTtsInFlight = new Set();
@@ -2623,6 +2672,53 @@ PYROX_HTML = """<!DOCTYPE html>
             <line x1="12" y1="19" x2="12" y2="23"></line>
         </svg>
     `;
+
+    function openCanvasEditor(initialCode = "") {
+        const editor = document.getElementById("canvasEditorArea");
+        const frame = document.getElementById("canvasPreviewFrame");
+        const btn = document.getElementById("canvasTogglePreviewBtn");
+        if (initialCode) editor.value = initialCode;
+        canvasPreviewOpen = false;
+        editor.style.display = "block";
+        frame.style.display = "none";
+        btn.textContent = "Preview HTML";
+        openModal("canvasModal");
+    }
+
+    function toggleCanvasPreview() {
+        const editor = document.getElementById("canvasEditorArea");
+        const frame = document.getElementById("canvasPreviewFrame");
+        const btn = document.getElementById("canvasTogglePreviewBtn");
+        canvasPreviewOpen = !canvasPreviewOpen;
+        if (canvasPreviewOpen) {
+            frame.srcdoc = editor.value || "<p style='font-family:sans-serif;padding:16px;'>Empty Canvas</p>";
+            editor.style.display = "none";
+            frame.style.display = "block";
+            btn.textContent = "Edit Code";
+        } else {
+            editor.style.display = "block";
+            frame.style.display = "none";
+            btn.textContent = "Preview HTML";
+        }
+    }
+
+    function copyCanvasCode(btnEl) {
+        const val = document.getElementById("canvasEditorArea").value || "";
+        copyTextReliable(val, btnEl, "Copy");
+    }
+
+    function downloadCanvasFile() {
+        const val = document.getElementById("canvasEditorArea").value || "";
+        if (!val.trim()) return;
+        const isHtml = /<html|<body|<!doctype/i.test(val);
+        const blob = new Blob([val], { type: "text/plain;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = isHtml ? "pyrox_canvas.html" : "pyrox_canvas_code.txt";
+        a.click();
+        URL.revokeObjectURL(url);
+    }
 
     function buildLoaderMarkup(isSearching) {
         const label = isSearching
@@ -3203,7 +3299,7 @@ PYROX_HTML = """<!DOCTYPE html>
             <div class="greeting-center" id="greetingBox">
                 <div class="greeting-logo-row">
                     <span class="pyrox-logo-badge" style="width:52px;height:52px;">
-                        <svg width="50" height="50"><use href="#pyroxFlameIcon"></use></svg>
+                        <svg width="50" height="50"><use href="#pyroxInfinityIcon"></use></svg>
                     </span>
                     <span class="greeting-logo-title" id="greetingBrandName">${getThemeLabel()}</span>
                 </div>
@@ -3281,13 +3377,6 @@ PYROX_HTML = """<!DOCTYPE html>
         };
         reader.readAsDataURL(file);
         e.target.value = "";
-    }
-
-    function promptCanvasMode() {
-        closePlusMenu();
-        const input = document.getElementById("promptInput");
-        input.value = "Canvas draft: ";
-        input.focus();
     }
 
     async function openCamera() {
@@ -3531,25 +3620,46 @@ PYROX_HTML = """<!DOCTYPE html>
             const rawCode = pre.textContent || pre.innerText || "";
             const wrap = document.createElement("div");
             wrap.className = "code-block-wrap";
-            const btn = document.createElement("button");
-            btn.type = "button";
-            btn.className = "code-copy-btn";
-            btn.textContent = "Copy";
-            btn.setAttribute("data-copy-payload", rawCode);
+
+            const toolbar = document.createElement("div");
+            toolbar.className = "code-toolbar";
+
+            const canvasBtn = document.createElement("button");
+            canvasBtn.type = "button";
+            canvasBtn.className = "code-copy-btn code-canvas-btn";
+            canvasBtn.textContent = "Canvas";
+            canvasBtn.setAttribute("data-copy-payload", rawCode);
+
+            const copyBtn = document.createElement("button");
+            copyBtn.type = "button";
+            copyBtn.className = "code-copy-btn code-only-copy-btn";
+            copyBtn.textContent = "Copy";
+            copyBtn.setAttribute("data-copy-payload", rawCode);
+
+            toolbar.appendChild(canvasBtn);
+            toolbar.appendChild(copyBtn);
+
             pre.parentNode.insertBefore(wrap, pre);
             wrap.appendChild(pre);
-            wrap.appendChild(btn);
+            wrap.appendChild(toolbar);
         });
         return container.innerHTML;
     }
 
     function attachCodeCopyListeners(rootEl) {
         if (!rootEl) return;
-        rootEl.querySelectorAll(".code-copy-btn").forEach((btn) => {
+        rootEl.querySelectorAll(".code-only-copy-btn").forEach((btn) => {
             btn.onclick = (e) => {
                 e.stopPropagation();
                 const payload = btn.getAttribute("data-copy-payload") || "";
                 copyTextReliable(payload, btn, "Copy");
+            };
+        });
+        rootEl.querySelectorAll(".code-canvas-btn").forEach((btn) => {
+            btn.onclick = (e) => {
+                e.stopPropagation();
+                const payload = btn.getAttribute("data-copy-payload") || "";
+                openCanvasEditor(payload);
             };
         });
     }
@@ -3932,7 +4042,7 @@ PYROX_HTML = """<!DOCTYPE html>
         appendItemToActiveFolder("user", messageToSend);
         recordQuestionUsage(isHeavy);
 
-        const historySnapshot = currentConversationHistory.slice(-16);
+        const historySnapshot = currentConversationHistory.slice(-14);
 
         const searchLikely =
             /\b(aaj|kal|today|tomorrow|news|latest|festival|tyohar|weather|price|cost|rate|kitne ka|2025|2026|2027|kab hai|kya chal raha|vs|versus|launch)\b/i.test(
@@ -4049,4 +4159,3 @@ PYROX_HTML = """<!DOCTYPE html>
 </script>
 </body>
 </html>
-"""
